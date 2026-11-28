@@ -309,6 +309,18 @@ def main() -> None:
         default=True,
         help="PyTorch TransformerEncoder fast path (nested tensors). Disable with --no-mha-fastpath.",
     )
+    parser.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="Load model (and optimizer if stored) and continue from --start-epoch.",
+    )
+    parser.add_argument(
+        "--start-epoch",
+        type=int,
+        default=None,
+        help="First epoch number when resuming (default: checkpoint epoch+1, or 1).",
+    )
     parser.add_argument("--source-tag", type=str, default="tactical_bc", help="Checkpoint extra['source'] label.")
     parser.add_argument(
         "--max-train-rows",
@@ -325,7 +337,12 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # PyTorch only allows this before the first parallel work (or a
+        # second call in the same process, e.g. a resume test).
+        pass
     set_seed(args.seed)
     sdpa = configure_sdpa(args.sdpa)
     configure_mha_fastpath(args.mha_fastpath)
@@ -404,6 +421,22 @@ def main() -> None:
     arch["dropout"] = float(args.dropout)
     model = new_policy(arch, device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    start_epoch = 1
+    if args.init_checkpoint is not None:
+        from battleboats.training.checkpoints import load_checkpoint
+
+        ckpt_path = Path(args.init_checkpoint)
+        model, _ = load_checkpoint(ckpt_path, device)
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        raw = torch.load(ckpt_path, map_location=device, weights_only=False)
+        if raw.get("optimizer") is not None:
+            opt.load_state_dict(raw["optimizer"])
+        start_epoch = int(args.start_epoch or (int(raw.get("epoch") or 0) + 1))
+        print(f"resumed {ckpt_path}  start_epoch={start_epoch}", flush=True)
+    if start_epoch < 1:
+        start_epoch = 1
+    if start_epoch > args.epochs:
+        raise SystemExit(f"--start-epoch {start_epoch} is past --epochs {args.epochs}")
     args.save_dir.mkdir(parents=True, exist_ok=True)
     session = ManifestSession(
         canonical_run_dir(args.save_dir),
@@ -415,7 +448,7 @@ def main() -> None:
     best_joint = -1.0
     best_path: Optional[Path] = None
     t0 = time.time()
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         model.train()
         running = 0.0
         n_b = 0
@@ -471,6 +504,7 @@ def main() -> None:
             extra={
                 "source": args.source_tag,
                 "epoch": epoch,
+                "optimizer": opt.state_dict(),
                 "metrics": {"train": train_metrics, "val": val_metrics},
             },
         )
@@ -483,13 +517,18 @@ def main() -> None:
                 extra={
                     "source": args.source_tag,
                     "epoch": epoch,
+                    "optimizer": opt.state_dict(),
                     "metrics": {"train": train_metrics, "val": val_metrics},
                 },
             )
             print(f"  new best val joint {best_joint:.4f} -> {best_path}", flush=True)
 
     summary = {
-        "init": "from scratch (PyTorch default)",
+        "init": (
+            f"resumed {args.init_checkpoint} at epoch {start_epoch}"
+            if args.init_checkpoint
+            else "from scratch (PyTorch default)"
+        ),
         "arch": model_config_of(model),
         "value_head": (
             "MSE on discounted terminal returns; G_t = z * 0.99**(K-1-t) "
@@ -511,6 +550,8 @@ def main() -> None:
         "max_train_rows": args.max_train_rows,
         "max_val_rows": args.max_val_rows,
         "epochs": args.epochs,
+        "start_epoch": start_epoch,
+        "init_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else None,
         "batch_size": args.batch_size,
         "lr": args.lr,
         "vf_coef": args.vf_coef,
