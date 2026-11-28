@@ -54,6 +54,62 @@ def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def configure_sdpa(mode: str) -> str:
+    """Select the SDPA backend. ``math`` disables Flash / mem-efficient / cuDNN.
+
+    Those kernels are still experimental on ROCm and are the leading suspect
+    for MES/GPU resets during BC. ``auto`` leaves PyTorch's defaults.
+    """
+    mode = (mode or "auto").strip().lower()
+    if mode in ("auto", "default"):
+        return "auto"
+    if mode != "math":
+        raise ValueError(f"unknown --sdpa {mode!r}; expected auto or math")
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
+    if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+        torch.backends.cuda.enable_cudnn_sdp(False)
+    torch.backends.cuda.enable_math_sdp(True)
+    return "math"
+
+
+def configure_mha_fastpath(enabled: bool) -> None:
+    """The TransformerEncoder fast path builds nested tensors from the pad mask.
+
+    That path is still prototype and has been implicated in ROCm MES faults.
+    """
+    if hasattr(torch.backends, "mha"):
+        torch.backends.mha.set_fastpath_enabled(bool(enabled))
+
+
+def default_batch_size(device: torch.device) -> int:
+    """256 is the historical CPU default (v0.4.0).
+
+    On the RX 7800 XT (ROCm, exposed as ``cuda``), batch 256 with the 48x24
+    padded length (~230-395 tokens) reliably trips a MES GPU reset after
+    12-24 minutes. Batch 64 completed 6 epochs with no reset. See the
+    2026-11-28 bisect in runs/bc_doctrines_v0.6.0/probes/.
+    """
+    return 64 if device.type == "cuda" else 256
+
+
+def make_collate(pad_to: int):
+    """Optionally pad every batch to a fixed length (or the batch max, if larger)."""
+
+    def _collate(batch):
+        tokens, pad_mask, globals_t, actions, returns = collate_tactical_bc(batch)
+        if pad_to and tokens.shape[1] < pad_to:
+            B, N, D = tokens.shape
+            extra = pad_to - N
+            tokens = torch.cat([tokens, tokens.new_zeros(B, extra, D)], dim=1)
+            pad_mask = torch.cat([pad_mask, pad_mask.new_zeros(B, extra)], dim=1)
+        return tokens, pad_mask, globals_t, actions, returns
+
+    return _collate
 
 
 def new_policy(arch: Dict[str, Any], device: torch.device) -> PolicyNetwork:
@@ -197,7 +253,12 @@ def main() -> None:
         ),
     )
     parser.add_argument("--epochs", type=int, default=8)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Default 256 on CPU, 64 on CUDA/ROCm (batch 256 resets the 7800 XT).",
+    )
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--dropout", type=float, default=0.1)
@@ -230,6 +291,24 @@ def main() -> None:
         "natural samples train rows uniformly so the clone keeps the teacher's verb frequencies.",
     )
     parser.add_argument("--log-every", type=int, default=0, help="Print running loss every N batches (0 = off).")
+    parser.add_argument(
+        "--sdpa",
+        choices=("auto", "math"),
+        default="auto",
+        help="Attention backend: auto (PyTorch default, Flash/mem-efficient allowed) or math only.",
+    )
+    parser.add_argument(
+        "--pad-to",
+        type=int,
+        default=0,
+        help="Pad every batch to this many tokens (0 = pad to the batch max only).",
+    )
+    parser.add_argument(
+        "--mha-fastpath",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="PyTorch TransformerEncoder fast path (nested tensors). Disable with --no-mha-fastpath.",
+    )
     parser.add_argument("--source-tag", type=str, default="tactical_bc", help="Checkpoint extra['source'] label.")
     parser.add_argument(
         "--max-train-rows",
@@ -248,7 +327,12 @@ def main() -> None:
     torch.set_num_threads(args.threads)
     torch.set_num_interop_threads(1)
     set_seed(args.seed)
+    sdpa = configure_sdpa(args.sdpa)
+    configure_mha_fastpath(args.mha_fastpath)
     device = resolve_device(args.device)
+    if args.batch_size is None:
+        args.batch_size = default_batch_size(device)
+    collate_fn = make_collate(args.pad_to)
 
     split_path = args.split or (args.harvest / "split.json")
     split = json.loads(split_path.read_text())
@@ -288,7 +372,7 @@ def main() -> None:
     val_verb_hist = _verb_hist(val_epoch_full, val_epoch_idx)
     print(
         f"train games={len(train_ids)} rows={len(train_ds)}/{n_full_train_rows} "
-        f"val games={len(val_ids)} rows={len(val_ds)}/{len(val_full)} device={device}",
+        f"val games={len(val_ids)} rows={len(val_ds)}/{len(val_full)} device={device} batch_size={args.batch_size} sdpa={sdpa} mha_fastpath={args.mha_fastpath} pad_to={args.pad_to}",
         flush=True,
     )
     print("train verbs:", json.dumps(train_verb_hist), flush=True)
@@ -298,7 +382,7 @@ def main() -> None:
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
-        collate_fn=collate_tactical_bc,
+        collate_fn=collate_fn,
         drop_last=False,
     )
     val_loader = DataLoader(
@@ -306,14 +390,14 @@ def main() -> None:
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
-        collate_fn=collate_tactical_bc,
+        collate_fn=collate_fn,
     )
     full_val_loader = DataLoader(
         val_full,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
-        collate_fn=collate_tactical_bc,
+        collate_fn=collate_fn,
     )
 
     arch = dict(V0_3_0_ARCH)
