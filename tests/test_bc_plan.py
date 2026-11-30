@@ -199,3 +199,21 @@ def test_plan_masks_and_clone_buys_only_affordable_plan() -> None:
         eng.step(act)
         steps += 1
     assert buys > 0 and agent.stats["plan_buys"] == buys and agent.stats["off_plan_buys"] == 0
+
+
+def test_diag_plan_buys_runs(tmp_path) -> None:
+    import scripts.diag_plan_buys as diag
+
+    from battleboats.training.checkpoints import save_checkpoint
+
+    save_checkpoint(_plan_net(), tmp_path / "p.pt")
+    for focal in ("scripted", str(tmp_path / "p.pt")):
+        old = sys.argv
+        sys.argv = ["diag_plan_buys.py", "--focal", focal, "--games", "2", "--workers", "1", "--map", "16x8",
+                    "--out", str(tmp_path / "d.json")]
+        try:
+            diag.main()
+        finally:
+            sys.argv = old
+        s = json.loads((tmp_path / "d.json").read_text())["summary"]
+        assert s["games"] == 2 and s["buys"] >= s["off_plan"] >= 0
