@@ -323,6 +323,10 @@ class SeatMemory:
     doctrine: Doctrine
     jitter: Dict[ShipType, float]
     planned_buy: Optional[ShipType] = None
+    # Hull plan in force for the latest decision: ``planned_buy`` at the start of
+    # the step, or the hull sampled during it (kept even if that step bought it).
+    # Bookkeeping only (BC plan labels); never read by the agent.
+    step_plan: Optional[ShipType] = None
     built_counts: Counter = field(default_factory=Counter)
     ports_built: int = 0
     builder_assignments: Dict[int, Pos] = field(default_factory=dict)
@@ -404,6 +408,7 @@ def decide(view: FogView, mem: SeatMemory, rng: random.Random, config: ScriptedA
         mem.visited = {}
         mem.sidestepped = set()
     mem.steps_in_turn += 1
+    mem.step_plan = mem.planned_buy
     for s in view.ships:
         mem.visited.setdefault(s.id, set()).add(s.pos)
     if mem.steps_in_turn > config.max_steps_per_turn:
@@ -1259,6 +1264,7 @@ class _Decision:
                 return act
         if m.planned_buy is None:
             m.planned_buy = self.sample_hull(self.hull_scores())
+            m.step_plan = m.planned_buy
         stocked = any(not p.is_home and p.stockpile >= 25 for p in v.ports)
         if m.planned_buy not in affordable and own[MERCHANT] == 0 and stocked and MERCHANT in affordable:
             act = self._bought(self.build_for(MERCHANT))

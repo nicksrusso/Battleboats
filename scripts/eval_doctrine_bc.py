@@ -94,6 +94,12 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
         teacher_side = job["checkpoint"] == "scripted"
         net = None if teacher_side else _policy(job["checkpoint"])
         focal = make_agent("scripted_agent", doctrine=job["clone"]) if teacher_side else None
+        plan_clone = None
+        if net is not None:
+            from battleboats.training.plan_clone import PlanCloneAgent, is_plan_policy
+
+            if is_plan_policy(net):
+                plan_clone = PlanCloneAgent(net)
         opp_kind = job["opponent"]
         opp = make_agent("random") if opp_kind == "random" else make_agent("scripted_agent", doctrine=opp_kind)
         rngs = {0: random.Random(seed * 2 + 1), 1: random.Random(seed * 2 + 2)}
@@ -110,6 +116,8 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
                     action = focal.act(engine, pid, rngs[pid])
                     if not engine_accepts(engine, pid, action):
                         action = EndTurnAction()
+                elif plan_clone is not None:
+                    action = plan_clone.choose(engine, pid)
                 else:
                     action = _policy_action(net, engine, pid)
             else:
@@ -120,6 +128,8 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             if per_turn[(pid, engine.turn)] > MAX_ACTIONS_PER_TURN and not isinstance(action, EndTurnAction):
                 forced_end[pid] += 1
                 action = EndTurnAction()
+            if pid == clone_seat and plan_clone is not None:
+                plan_clone.commit(action)
             if isinstance(action, BuildShipAction):
                 buys[pid][action.ship_type.value] += 1
             if isinstance(action, CapturePortAction):
@@ -140,6 +150,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             "clone_captures": captures[clone_seat],
             "opp_captures": captures[1 - clone_seat],
             "forced_end": forced_end[clone_seat],
+            "clone_plan_stats": plan_clone.stats if plan_clone is not None else None,
             "wall_sec": time.time() - t0,
         }
     except Exception as exc:
@@ -203,6 +214,11 @@ def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             for r in b:
                 cb.update(r["clone_buys"])
             d[bucket]["clone_buys"] = dict(cb.most_common())
+            ps = [r["clone_plan_stats"] for r in b if r.get("clone_plan_stats")]
+            if ps:
+                d[bucket]["clone_plans"] = dict(sum((Counter(p["plans"]) for p in ps), Counter()).most_common())
+                d[bucket]["plan_buys"] = sum(p["plan_buys"] for p in ps)
+                d[bucket]["off_plan_buys"] = sum(p["off_plan_buys"] for p in ps)
             if bucket == "teacher":
                 tb: Counter = Counter()
                 for r in b:

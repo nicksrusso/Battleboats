@@ -29,14 +29,15 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
 
-from battleboats.envs.action_masks import BatchedMasks
-from battleboats.envs.observation import TOKEN_DIM
+from battleboats.envs.action_masks import SHIP_TYPE_ORDER, BatchedMasks
+from battleboats.envs.observation import GLOBALS_DIM, TOKEN_DIM
 from battleboats.training.checkpoints import model_config_of, save_checkpoint
 from battleboats.training.device import resolve_device
 from battleboats.training.manifest import ManifestSession, canonical_run_dir
 from battleboats.training.policy import (
     VERB_NAMES,
     VERB_TO_IDX,
+    NUM_SHIP_TYPES,
     VERBS_WITH_TARGET,
     PolicyNetwork,
 )
@@ -122,10 +123,15 @@ def new_policy(arch: Dict[str, Any], device: torch.device) -> PolicyNetwork:
     return net.to(device)
 
 
-def bc_loss(model, tokens, pad_mask, globals_t, actions, returns, vf_coef: float):
+def bc_loss(model, tokens, pad_mask, globals_t, actions, returns, vf_coef: float,
+            plan_coef: float = 1.0, extras: Optional[Dict[str, Any]] = None):
+    """BC loss. Plan clones (``model.plan_types > 0``, 4-column actions) add
+    ``plan_coef`` x cross-entropy of the plan head on rows with a plan label.
+    Pass a dict as ``extras`` to get the plan logits / labels back."""
     asset_idx, verb_idx, target_idx = actions[:, 0], actions[:, 1], actions[:, 2]
     masks = BatchedMasks(pad_mask)
-    logp, _ent, value = model.evaluate_actions(
+    plan = int(getattr(model, "plan_types", 0) or 0) > 0 and actions.shape[1] > 3
+    out = model.evaluate_actions(
         tokens,
         pad_mask,
         asset_idx,
@@ -134,10 +140,25 @@ def bc_loss(model, tokens, pad_mask, globals_t, actions, returns, vf_coef: float
         masks,
         skill_idx=0,
         globals=globals_t,
+        return_factors=plan,
     )
+    logp, _ent, value = out[:3]
     policy_loss = -logp.mean()
     value_loss = torch.nn.functional.mse_loss(value, returns)
     loss = policy_loss + vf_coef * value_loss
+    if plan:
+        labels = actions[:, 3]
+        logits = model.plan_logits(out[3]["context"])
+        has = labels >= 0
+        if bool(has.any()):
+            plan_loss = torch.nn.functional.cross_entropy(logits[has], labels[has])
+            loss = loss + plan_coef * plan_loss
+        else:
+            plan_loss = logits.sum() * 0.0
+        if extras is not None:
+            extras["plan_logits"] = logits.detach()
+            extras["plan_labels"] = labels
+            extras["plan_loss"] = float(plan_loss.detach())
     return loss, policy_loss, value_loss, logp.mean()
 
 
@@ -170,8 +191,12 @@ def greedy_decode(model, tokens, pad_mask, globals_t):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, vf_coef: float) -> Dict[str, Any]:
+def evaluate(model, loader, device, vf_coef: float, plan_coef: float = 1.0) -> Dict[str, Any]:
     model.eval()
+    plan_n = plan_ok = fresh_n = fresh_ok = 0
+    plan_loss_sum = 0.0
+    fresh_label = [0] * NUM_SHIP_TYPES
+    fresh_pred_mass = [0.0] * NUM_SHIP_TYPES
     tot_loss = tot_pol = tot_val = tot_logp = 0.0
     n_batches = 0
     n = 0
@@ -184,9 +209,27 @@ def evaluate(model, loader, device, vf_coef: float) -> Dict[str, Any]:
         globals_t = globals_t.to(device)
         actions = actions.to(device)
         returns = returns.to(device)
+        ex: Dict[str, Any] = {}
         loss, pol, val, logp = bc_loss(
-            model, tokens, pad_mask, globals_t, actions, returns, vf_coef
+            model, tokens, pad_mask, globals_t, actions, returns, vf_coef, plan_coef, ex
         )
+        if "plan_logits" in ex:
+            labels = ex["plan_labels"]
+            has = labels >= 0
+            pred = ex["plan_logits"].argmax(dim=-1)
+            # plan_in "none" (slot 0 of the appended one-hot) = fresh plan draws
+            fresh = has & (globals_t[:, GLOBALS_DIM] > 0.5)
+            plan_n += int(has.sum())
+            plan_ok += int((has & (pred == labels)).sum())
+            fresh_n += int(fresh.sum())
+            fresh_ok += int((fresh & (pred == labels)).sum())
+            plan_loss_sum += ex["plan_loss"]
+            if bool(fresh.any()):
+                probs = torch.softmax(ex["plan_logits"][fresh], dim=-1).sum(dim=0).tolist()
+                for k in range(NUM_SHIP_TYPES):
+                    fresh_pred_mass[k] += probs[k]
+                for lab in labels[fresh].tolist():
+                    fresh_label[int(lab)] += 1
         tot_loss += float(loss.detach())
         tot_pol += float(pol.detach())
         tot_val += float(val.detach())
@@ -216,7 +259,20 @@ def evaluate(model, loader, device, vf_coef: float) -> Dict[str, Any]:
     def _rate(k, d):
         return (k / d) if d else None
 
+    plan_metrics = None
+    if plan_n:
+        names = [t.value for t in SHIP_TYPE_ORDER]
+        plan_metrics = {
+            "n": plan_n,
+            "acc": plan_ok / plan_n,
+            "loss": plan_loss_sum / n_batches,
+            "fresh_n": fresh_n,
+            "fresh_acc": (fresh_ok / fresh_n) if fresh_n else None,
+            "fresh_label_mix": {names[k]: fresh_label[k] / max(1, fresh_n) for k in range(NUM_SHIP_TYPES)},
+            "fresh_pred_mix": {names[k]: fresh_pred_mass[k] / max(1, fresh_n) for k in range(NUM_SHIP_TYPES)},
+        }
     return {
+        "plan": plan_metrics,
         "loss": tot_loss / n_batches if n_batches else None,
         "policy_loss": tot_pol / n_batches if n_batches else None,
         "value_loss": tot_val / n_batches if n_batches else None,
@@ -321,6 +377,12 @@ def main() -> None:
         default=None,
         help="First epoch number when resuming (default: checkpoint epoch+1, or 1).",
     )
+    parser.add_argument(
+        "--plan-head",
+        action="store_true",
+        help="Buy-plan clone (plan_clone.py): plan one-hot in globals + 8-way plan head. Needs plan labels in the harvest.",
+    )
+    parser.add_argument("--plan-coef", type=float, default=1.0, help="Weight of the plan-head cross-entropy.")
     parser.add_argument("--source-tag", type=str, default="tactical_bc", help="Checkpoint extra['source'] label.")
     parser.add_argument(
         "--max-train-rows",
@@ -359,14 +421,15 @@ def main() -> None:
         cache = args.cache_dir
         train_full = CompactBCDataset(
             args.harvest, train_ids, args.max_train_rows, args.seed, mode=args.row_mix,
-            cache_dir=cache and cache / f"train_{args.row_mix}",
+            cache_dir=cache and cache / f"train_{args.row_mix}", plan=args.plan_head,
         )
         val_epoch_full = CompactBCDataset(
-            args.harvest, val_ids, args.max_val_rows, args.seed + 1, cache_dir=cache and cache / "val_epoch"
+            args.harvest, val_ids, args.max_val_rows, args.seed + 1, cache_dir=cache and cache / "val_epoch",
+            plan=args.plan_head,
         )
         val_full = CompactBCDataset(
             args.harvest, val_ids, args.full_val_rows, args.seed + 2, mode="natural",
-            cache_dir=cache and cache / "val_full",
+            cache_dir=cache and cache / "val_full", plan=args.plan_head,
         )
         train_idx = list(range(len(train_full)))
         val_epoch_idx = list(range(len(val_epoch_full)))
@@ -419,6 +482,13 @@ def main() -> None:
 
     arch = dict(V0_3_0_ARCH)
     arch["dropout"] = float(args.dropout)
+    if args.plan_head:
+        if not args.compact:
+            raise SystemExit("--plan-head needs --compact")
+        from battleboats.training.plan_clone import PLAN_GLOBALS_DIM
+
+        arch["plan_types"] = NUM_SHIP_TYPES
+        arch["globals_dim"] = PLAN_GLOBALS_DIM
     model = new_policy(arch, device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     start_epoch = 1
@@ -427,6 +497,8 @@ def main() -> None:
 
         ckpt_path = Path(args.init_checkpoint)
         model, _ = load_checkpoint(ckpt_path, device)
+        if bool(args.plan_head) != (int(getattr(model, "plan_types", 0) or 0) > 0):
+            raise SystemExit("--plan-head must match the init checkpoint (plan_types)")
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         raw = torch.load(ckpt_path, map_location=device, weights_only=False)
         if raw.get("optimizer") is not None:
@@ -460,7 +532,7 @@ def main() -> None:
             actions = actions.to(device)
             returns = returns.to(device)
             loss, _pol, _val, _logp = bc_loss(
-                model, tokens, pad_mask, globals_t, actions, returns, args.vf_coef
+                model, tokens, pad_mask, globals_t, actions, returns, args.vf_coef, args.plan_coef
             )
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -474,7 +546,7 @@ def main() -> None:
         train_metrics = {
             "loss_running": running / n_b if n_b else None,
         }
-        val_metrics = evaluate(model, val_loader, device, args.vf_coef)
+        val_metrics = evaluate(model, val_loader, device, args.vf_coef, args.plan_coef)
         rec = {
             "epoch": epoch,
             "train": train_metrics,
@@ -496,6 +568,10 @@ def main() -> None:
             json.dumps(val_metrics["agreement_by_group"], default=str),
             flush=True,
         )
+        if val_metrics.get("plan"):
+            pm = val_metrics["plan"]
+            print(f"  val plan: acc={pm['acc']:.4f} fresh_acc={pm['fresh_acc']} n={pm['n']} fresh_n={pm['fresh_n']} "
+                  f"loss={pm['loss']:.4f}", flush=True)
 
         latest = args.save_dir / "latest.pt"
         save_checkpoint(
@@ -555,6 +631,8 @@ def main() -> None:
         "batch_size": args.batch_size,
         "lr": args.lr,
         "vf_coef": args.vf_coef,
+        "plan_head": bool(args.plan_head),
+        "plan_coef": args.plan_coef,
         "seed": args.seed,
         "best_val_joint": best_joint,
         "best_checkpoint": str(best_path) if best_path else None,
@@ -567,7 +645,7 @@ def main() -> None:
 
         best_model, _ = load_checkpoint(best_path, device)
         best_model.eval()
-        full_val = evaluate(best_model, full_val_loader, device, args.vf_coef)
+        full_val = evaluate(best_model, full_val_loader, device, args.vf_coef, args.plan_coef)
         summary["full_val"] = full_val
         summary["best_val_joint_full"] = (full_val.get("agreement") or {}).get("joint")
         print(

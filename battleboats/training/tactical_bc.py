@@ -145,6 +145,9 @@ def pack_game_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, np.ndarray]:
     globals_arr = np.zeros((n, GLOBALS_DIM), dtype=np.float32)
     returns = np.zeros((n,), dtype=np.float32)
     verbs = np.zeros((n,), dtype=np.int8)
+    # Optional buy-plan columns (plan_clone.py): [plan_in, plan_label], -1 = none.
+    has_plan = any("plan" in r for r in rows)
+    plans = np.full((n, 2), -1, dtype=np.int16)
     for i, row in enumerate(rows):
         sl = slice(int(splits[i]), int(splits[i + 1]))
         data[sl] = np.asarray(row["tokens"], dtype=np.float16)
@@ -152,7 +155,9 @@ def pack_game_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, np.ndarray]:
         globals_arr[i] = np.asarray(row["globals"], dtype=np.float32)
         returns[i] = float(row["return"])
         verbs[i] = int(VERB_TO_IDX[row["verb"]])
-    return {
+        if "plan" in row:
+            plans[i] = np.asarray(row["plan"], dtype=np.int16)
+    out = {
         "tokens_data": data,
         "row_splits": splits,
         "actions": actions,
@@ -160,6 +165,9 @@ def pack_game_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, np.ndarray]:
         "returns": returns,
         "verbs": verbs,
     }
+    if has_plan:
+        out["plans"] = plans
+    return out
 
 
 def write_game_npz(
@@ -386,6 +394,11 @@ class CompactBCDataset(Dataset):
     the tokens and can drop them), and DataLoader workers share the mapping.
     Without ``cache_dir`` the arrays are built in RAM (preallocated, no concat).
 
+    ``plan=True`` (buy-plan clones, ``plan_clone.py``) also reads each game's
+    ``plans`` column ([plan_in, plan_label], -1 = none; missing -> all -1).
+    Items then carry globals widened by the plan_in one-hot
+    (``PLAN_SLOTS`` columns) and a 4th action column, the plan label.
+
     ``mode="stratified"`` uses the ``stratified_row_indices`` rule (rare verbs
     kept in full, move / endturn downsampled to ``max_rows``). ``mode="natural"``
     takes a uniform random sample of ``max_rows`` rows (natural verb mix), for
@@ -403,7 +416,9 @@ class CompactBCDataset(Dataset):
         mode: str = "stratified",
         keep_all: Optional[Set[str]] = None,
         cache_dir: Optional[str | Path] = None,
+        plan: bool = False,
     ):
+        self.plan = bool(plan)
         if mode not in ("stratified", "natural"):
             raise ValueError(f"mode must be stratified or natural, got {mode!r}")
         root = Path(harvest_dir)
@@ -424,6 +439,8 @@ class CompactBCDataset(Dataset):
             "mode": mode,
             "keep_all": sorted(keep_all) if keep_all is not None else None,
         }
+        if self.plan:
+            key["plan"] = True
         cache = Path(cache_dir) if cache_dir is not None else None
         if cache is not None and (cache / "key.json").is_file():
             meta = json.loads((cache / "key.json").read_text())
@@ -465,6 +482,7 @@ class CompactBCDataset(Dataset):
         actions = alloc("actions", (m, 3), np.int64)
         returns = alloc("returns", (m,), np.float32)
         verbs = alloc("verbs", (m,), np.int64)
+        plans = alloc("plans", (m, 2), np.int16) if self.plan else None
         gi = np.searchsorted(offsets, chosen, side="right") - 1
         out = 0
         for g in np.unique(gi):
@@ -481,25 +499,29 @@ class CompactBCDataset(Dataset):
                 actions[out : out + k] = z["actions"][rows]
                 returns[out : out + k] = z["returns"][rows]
                 verbs[out : out + k] = z["verbs"][rows]
+                if plans is not None:
+                    plans[out : out + k] = z["plans"][rows] if "plans" in z.files else -1
             out += k
         meta = {"key": key, "n_rows_full": n, "n_games": len(games)}
         if cache is not None:
-            for arr in (tokens, globals_arr, actions, returns, verbs):
+            for arr in (tokens, globals_arr, actions, returns, verbs) + ((plans,) if plans is not None else ()):
                 arr.flush()
             np.save(cache / "splits.npy", splits)
             (cache / "key.json").write_text(json.dumps(meta))
-            del tokens, globals_arr, actions, returns, verbs
+            del tokens, globals_arr, actions, returns, verbs, plans
             self._open(cache, meta)
             return
         self.n_rows_full, self.n_games = n, len(games)
         self.tokens, self.splits, self.globals = tokens, splits, globals_arr
         self.actions, self.returns, self.verbs = actions, returns, verbs
+        self.plans = plans
 
     def _open(self, cache: Path, meta: Dict[str, Any]) -> None:
         self.n_rows_full = int(meta["n_rows_full"])
         self.n_games = int(meta["n_games"])
         for name in self._FILES:
             setattr(self, name, np.load(cache / f"{name}.npy", mmap_mode="r"))
+        self.plans = np.load(cache / "plans.npy", mmap_mode="r") if self.plan else None
 
     def __len__(self) -> int:
         return int(self.actions.shape[0])
@@ -509,10 +531,18 @@ class CompactBCDataset(Dataset):
 
     def __getitem__(self, idx: int):
         lo, hi = int(self.splits[idx]), int(self.splits[idx + 1])
+        g = np.array(self.globals[idx], dtype=np.float32)
+        act = np.array(self.actions[idx], dtype=np.int64)
+        if self.plan:
+            from battleboats.training.plan_clone import plan_onehot
+
+            plan_in, plan_label = (int(x) for x in self.plans[idx])
+            g = np.concatenate([g, plan_onehot(plan_in)])
+            act = np.concatenate([act, np.asarray([plan_label], dtype=np.int64)])
         return (
             torch.from_numpy(np.asarray(self.tokens[lo:hi], dtype=np.float32)),
-            torch.from_numpy(np.array(self.globals[idx], dtype=np.float32)),
-            torch.from_numpy(np.array(self.actions[idx], dtype=np.int64)),
+            torch.from_numpy(g),
+            torch.from_numpy(act),
             torch.tensor(float(self.returns[idx]), dtype=torch.float32),
         )
 
