@@ -51,6 +51,7 @@ def model_config_of(policy: PolicyNetwork) -> Dict[str, Any]:
         "dropout": float(layer.dropout.p),
         "skill_count": int(getattr(policy, "skill_count", 0)),
         "globals_dim": int(getattr(policy, "globals_dim", policy.global_proj.in_features)),
+        "plan_types": int(getattr(policy, "plan_types", 0)),
     }
 
 

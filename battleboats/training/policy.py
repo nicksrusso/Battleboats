@@ -217,10 +217,18 @@ class PolicyNetwork(nn.Module):
         dropout: float = 0.1,
         skill_count: int = 0,
         globals_dim: int = GLOBALS_DIM,
+        plan_types: int = 0,
     ):
         super().__init__()
         self.d_model = d_model
         self.globals_dim = int(globals_dim)
+        # Optional buy-plan head (see battleboats/training/plan_clone.py): an
+        # unmasked categorical over hull types read off the pooled context. The
+        # current plan itself enters as extra one-hot globals (globals_dim then
+        # includes them). 0 keeps the old network.
+        self.plan_types = int(plan_types)
+        if self.plan_types > 0:
+            self.plan_head = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(), nn.Linear(d_model, self.plan_types))
         # One-hot skill / unit type, consumed as an embedding added to the
         # pooled context. 0 keeps the old network (no skill input).
         self.skill_count = int(skill_count)
@@ -346,6 +354,12 @@ class PolicyNetwork(nn.Module):
             if idx.numel() == 1 and batch > 1:
                 idx = idx.expand(batch)
         return context + self.skill_embed(idx)
+
+    def plan_logits(self, context: torch.Tensor) -> torch.Tensor:
+        """context: (B, d_model) -> (B, plan_types) unmasked buy-plan logits."""
+        if self.plan_types <= 0:
+            raise RuntimeError("this policy has no plan head (plan_types=0)")
+        return self.plan_head(context)
 
     def value(self, context: torch.Tensor) -> torch.Tensor:
         """context: (B, d_model) -> V(s): (B,) in [-1, 1].
@@ -664,6 +678,7 @@ class PolicyNetwork(nn.Module):
                 "ent_asset": ent_a,
                 "ent_verb": ent_v,
                 "ent_target": ent_t,
+                "context": context,
             }
         return joint_logprob, entropy, value
 

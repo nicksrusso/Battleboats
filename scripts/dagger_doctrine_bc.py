@@ -18,6 +18,18 @@ Labelled rows use the same layout as ``harvest_doctrine_bc.py`` (fogged
 discounted returns for the clone seat), so ``CompactBCDataset`` reads them.
 ``--keep-frac`` keeps a uniform random fraction of rows (natural verb mix).
 
+Every row also carries buy-plan columns ``[plan_in, plan_label]`` (ship-type
+index, -1 = none; see ``battleboats/training/plan_clone.py``): ``plan_in`` is
+the teacher's ``planned_buy`` at the start of the step (teacher forcing),
+``plan_label`` its ``step_plan`` (the plan in force after any sampling that
+step). ``--checkpoint scripted`` runs the teacher alone (a live harvest, every
+action the teacher's). For a plan clone the clone keeps its own plan
+(``PlanCloneAgent``); with ``--plan-sync`` (default) the shadow teacher's
+``planned_buy`` is set to the clone's plan before each label, so labels say
+what the teacher would do holding the clone's plan, and fresh plan labels are
+the teacher's own draws. Use ``--no-plan-sync`` for the same-state buy-mix
+check (teacher keeps an independent plan, as before).
+
 Per decision it also stores a small diagnostic record (turn, cash, teacher vs
 clone verb / ship type / port, fleet counts, whether the enemy home is known,
 and at teacher buys the teacher's own hull distribution) in ``diag/``.
@@ -68,6 +80,7 @@ from battleboats.core.gameEngine import gameEngine  # noqa: E402
 from battleboats.core.shipyard.ship_type import ShipType  # noqa: E402
 from battleboats.envs.action_masks import SHIP_TYPE_TO_IDX, ActionMasks  # noqa: E402
 from battleboats.envs.observation import build_entity_tokens, build_globals  # noqa: E402
+from battleboats.training.plan_clone import PlanCloneAgent, is_plan_policy, plan_index  # noqa: E402
 from battleboats.training.policy import VERB_NAMES, VERB_TO_IDX  # noqa: E402
 from battleboats.training.tactical_bc import GAMMA_DEFAULT, discounted_returns, write_game_npz  # noqa: E402
 from battleboats.ui.maps import resolve_map  # noqa: E402
@@ -82,6 +95,8 @@ DIAG_COLS = (
     "turn", "cash", "t_verb", "c_verb", "t_type", "c_type", "t_asset", "c_asset", "teacher_exec",
     "own_ships", "own_destroyers", "own_capitals", "enemy_home_known", "enemy_subs_seen",
     "planned_before",  # teacher had a planned hull before this decision (-1 none, else type idx)
+    "c_plan",  # plan clone: its plan at the start of the decision (-1 none / not a plan clone)
+    "t_plan",  # teacher step_plan after this decision (-1 none)
 )
 DIAG_FLOAT_COLS = ("tp_label", "tp_max", "tp_capital", "tp_destroyer")  # teacher hull probs at teacher buys
 
@@ -150,7 +165,12 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             engine = gameEngine(str(rm.path))
             engine.reset(seed=seed)
         engine._refresh_sightings()
-        net = _policy(job["checkpoint"])
+        teacher_only = job["checkpoint"] == "scripted"
+        net = None if teacher_only else _policy(job["checkpoint"])
+        if teacher_only:
+            beta = 1.0
+        clone = PlanCloneAgent(net) if (net is not None and is_plan_policy(net)) else None
+        plan_sync = bool(job.get("plan_sync", True)) and clone is not None
         teacher = ScriptedAgent(ScriptedAgentConfig(doctrine=job["doctrine"]))
         opp_kind = job["opponent"]
         opp = make_agent("random") if opp_kind == "random" else make_agent("scripted_agent", doctrine=opp_kind)
@@ -173,14 +193,24 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             if pid == cs:
                 masks = ActionMasks(engine, pid)
                 legal = engine.enumerate_legal(pid)
+                c_plan0 = clone.plan if clone is not None else -1
+                if plan_sync and pid in teacher.memory:
+                    teacher.memory[pid].planned_buy = clone.plan_type
                 pb0 = teacher.memory[pid].planned_buy if pid in teacher.memory else None
                 label = teacher.act(engine, pid, rng_teacher)
+                t_plan = plan_index(teacher.memory[pid].step_plan)
                 if not engine_accepts(engine, pid, label, legal):
                     label = EndTurnAction()
-                with torch.no_grad():
-                    a, v, t, _lp, _val = net.act(masks.tokens, masks.pad_mask, masks, skill_idx=0, globals=masks.globals)
-                clone_action = masks.to_action(asset_idx=a, verb_idx=v, target_idx=t)
-                c_f = (int(a), int(v), -1 if t is None else int(t))
+                if teacher_only:
+                    clone_action = label
+                elif clone is not None:
+                    clone_action = clone.choose(engine, pid, masks)
+                else:
+                    with torch.no_grad():
+                        a, v, t, _lp, _val = net.act(masks.tokens, masks.pad_mask, masks, skill_idx=0, globals=masks.globals)
+                    clone_action = masks.to_action(asset_idx=a, verb_idx=v, target_idx=t)
+                c_f = _factor(masks, engine, pid, clone_action) or (-1, -1, -1)
+                c_f = (int(c_f[0]), int(c_f[1]), int(c_f[2]))
                 l_f = _factor(masks, engine, pid, label)
                 use_teacher = rng_mix.random() < beta
                 action = label if use_teacher else clone_action
@@ -218,6 +248,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
                             "globals": build_globals(engine, pid),
                             "action": [int(l_f[0]), int(l_f[1]), int(l_f[2])],
                             "verb": VERB_NAMES[int(l_f[1])],
+                            "plan": [plan_index(pb0), t_plan],
                         })
                 lv = -1 if l_f is None else int(l_f[1])
                 diag.append([
@@ -227,6 +258,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
                     -1 if l_f is None else int(l_f[0]), c_f[0], int(use_teacher),
                     sum(own.values()), own[ShipType.DESTROYER], sum(own[t] for t in CAPITALS), ehk, esub,
                     -1 if pb0 is None else SHIP_TYPE_TO_IDX[pb0],
+                    c_plan0, t_plan,
                 ])
                 diag_f.append(list(tp))
             else:
@@ -236,6 +268,8 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             per_turn[(pid, engine.turn)] += 1
             if per_turn[(pid, engine.turn)] > MAX_ACTIONS_PER_TURN and not isinstance(action, EndTurnAction):
                 action = EndTurnAction()
+            if pid == cs and clone is not None:
+                clone.commit(action)
             if isinstance(action, BuildShipAction):
                 buys[pid][action.ship_type.value] += 1
             engine.step(action)
@@ -279,6 +313,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             "seat_buys": dict(buys[cs]),
             "label_buys": dict(label_buys),
             "opp_buys": dict(buys[1 - cs]),
+            "clone_plan_stats": clone.stats if clone is not None else None,
             "wall_sec": time.time() - t0,
         }
     except Exception as exc:
@@ -288,7 +323,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--doctrine", required=True, choices=DOCTRINE_NAMES)
-    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--checkpoint", type=Path, required=True, help="Clone checkpoint, or 'scripted' for a teacher-only harvest.")
     ap.add_argument("--games", type=int, default=140)
     ap.add_argument("--beta", type=float, default=0.0, help="Probability the teacher's action is executed.")
     ap.add_argument("--keep-frac", type=float, default=1.0, help="Uniform fraction of labelled rows kept.")
@@ -298,6 +333,9 @@ def main() -> None:
     ap.add_argument("--game-idx-base", type=int, default=10_000_000)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--output-dir", type=Path, required=True)
+    ap.add_argument("--plan-sync", action=argparse.BooleanOptionalAction, default=True,
+                    help="Plan clones: set the shadow teacher's planned_buy to the clone's plan before each label.")
+    ap.add_argument("--val-frac", type=float, default=0.0, help="If > 0, write split.json (train/val by game).")
     args = ap.parse_args()
 
     opps = [o.strip() for o in args.opponents.split(",") if o.strip()]
@@ -309,13 +347,14 @@ def main() -> None:
     jobs = [
         {
             "doctrine": args.doctrine,
-            "checkpoint": str(args.checkpoint.resolve()),
+            "checkpoint": "scripted" if str(args.checkpoint) == "scripted" else str(args.checkpoint.resolve()),
             "opponent": opps[i % len(opps)],
             "clone_seat": (i // len(opps)) % 2,
             "seed": args.seed + i,
             "game_idx": args.game_idx_base + i,
             "beta": args.beta,
             "keep_frac": args.keep_frac,
+            "plan_sync": args.plan_sync,
             "map": args.map,
             "out_root": str(out),
         }
@@ -349,6 +388,10 @@ def main() -> None:
         "games": games,
     }
     (out / "manifest.json").write_text(json.dumps(manifest))
+    if args.val_frac > 0:
+        from battleboats.training.tactical_bc import write_split
+
+        write_split(out, seed=args.seed, val_frac=args.val_frac)
     dec = sum(r["decisions"] for r in ok)
     summary = {
         "games_ok": len(ok),
@@ -362,6 +405,9 @@ def main() -> None:
         "results": dict(Counter(r["result"] for r in ok)),
         "seat_buys": dict(sum((Counter(r["seat_buys"]) for r in ok), Counter()).most_common()),
         "label_buys": dict(sum((Counter(r["label_buys"]) for r in ok), Counter()).most_common()),
+        "clone_plans": dict(sum((Counter((r.get("clone_plan_stats") or {}).get("plans", {})) for r in ok), Counter()).most_common()),
+        "clone_plan_buys": sum((r.get("clone_plan_stats") or {}).get("plan_buys", 0) for r in ok),
+        "clone_off_plan_buys": sum((r.get("clone_plan_stats") or {}).get("off_plan_buys", 0) for r in ok),
         "elapsed_sec": time.time() - t0,
         "config": {k: str(v) for k, v in vars(args).items()},
     }
