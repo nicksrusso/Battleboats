@@ -52,6 +52,9 @@ def model_config_of(policy: PolicyNetwork) -> Dict[str, Any]:
         "skill_count": int(getattr(policy, "skill_count", 0)),
         "globals_dim": int(getattr(policy, "globals_dim", policy.global_proj.in_features)),
         "plan_types": int(getattr(policy, "plan_types", 0)),
+        "action_order": str(getattr(policy, "action_order", "asset_first")),
+        "move_hidden": int(getattr(policy, "move_hidden", 0)),
+        "move_layers": int(getattr(policy, "move_layers", 2)),
     }
 
 

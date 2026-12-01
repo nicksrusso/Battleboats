@@ -210,6 +210,26 @@ class ActionMasks:
             m[0, t] = True
         return m
 
+    # ------------------------------------------- verb-first (action_order) masks
+    def verbs_any(self) -> torch.Tensor:
+        """(1, NUM_VERBS) bool — verbs legal for at least one asset."""
+        self._ensure_built()
+        m = torch.zeros(1, NUM_VERBS, dtype=torch.bool, device=self.device)
+        for vs in self._verbs.values():
+            for v in vs:
+                m[0, v] = True
+        return m
+
+    def assets_for(self, verb_idx) -> torch.Tensor:
+        """(1, N) bool — assets for which ``verb_idx`` is legal."""
+        self._ensure_built()
+        v = int(verb_idx)
+        m = torch.zeros(1, self.n, dtype=torch.bool, device=self.device)
+        for a, vs in self._verbs.items():
+            if v in vs:
+                m[0, a] = True
+        return m
+
 
 class BatchedMasks:
     """Pad-aware, all-True-except-padding masks for a BATCH of stored BC states —
@@ -257,3 +277,11 @@ class BatchedMasks:
             return torch.ones((self.B, NUM_DIRECTIONS), dtype=torch.bool, device=self.pad_mask.device)
 
         raise ValueError(f"{verb_name} has no target sub-head")
+
+    def verbs_any(self) -> torch.Tensor:
+        """(B, NUM_VERBS) bool — all verbs open in unmasked BC."""
+        return torch.ones((self.B, NUM_VERBS), dtype=torch.bool, device=self.device)
+
+    def assets_for(self, verb_idx) -> torch.Tensor:
+        """(B, N) bool — any real token (padding only)."""
+        return self.pad_mask

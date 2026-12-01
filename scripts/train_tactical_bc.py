@@ -168,6 +168,8 @@ def greedy_decode(model, tokens, pad_mask, globals_t):
     B = tokens.shape[0]
     device = tokens.device
     masks = BatchedMasks(pad_mask)
+    if getattr(model, "action_order", "asset_first") == "verb_first":
+        return model.greedy_verb_first(tokens, pad_mask, globals_t, masks)
     embeddings, context = model.encode(tokens, pad_mask, globals_t)
     asset_logits = model.head_asset(context, embeddings, masks.asset)
     a_hat = asset_logits.argmax(dim=-1)
@@ -382,6 +384,14 @@ def main() -> None:
         action="store_true",
         help="Buy-plan clone (plan_clone.py): plan one-hot in globals + 8-way plan head. Needs plan labels in the harvest.",
     )
+    parser.add_argument(
+        "--action-order",
+        choices=("asset_first", "verb_first"),
+        default="asset_first",
+        help="Factorization of (asset, verb, target). verb_first adds deeper move asset/target heads.",
+    )
+    parser.add_argument("--move-hidden", type=int, default=0, help="verb_first move-head width (0 = 2*d_model).")
+    parser.add_argument("--move-layers", type=int, default=2, help="verb_first move-head hidden layers.")
     parser.add_argument("--plan-coef", type=float, default=1.0, help="Weight of the plan-head cross-entropy.")
     parser.add_argument("--source-tag", type=str, default="tactical_bc", help="Checkpoint extra['source'] label.")
     parser.add_argument(
@@ -489,7 +499,10 @@ def main() -> None:
 
         arch["plan_types"] = NUM_SHIP_TYPES
         arch["globals_dim"] = PLAN_GLOBALS_DIM
+    if args.action_order != "asset_first":
+        arch.update(action_order=args.action_order, move_hidden=args.move_hidden, move_layers=args.move_layers)
     model = new_policy(arch, device)
+    print(f"params={sum(p.numel() for p in model.parameters())} action_order={args.action_order}", flush=True)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     start_epoch = 1
     if args.init_checkpoint is not None:
@@ -499,6 +512,8 @@ def main() -> None:
         model, _ = load_checkpoint(ckpt_path, device)
         if bool(args.plan_head) != (int(getattr(model, "plan_types", 0) or 0) > 0):
             raise SystemExit("--plan-head must match the init checkpoint (plan_types)")
+        if getattr(model, "action_order", "asset_first") != args.action_order:
+            raise SystemExit("--action-order must match the init checkpoint")
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         raw = torch.load(ckpt_path, map_location=device, weights_only=False)
         if raw.get("optimizer") is not None:
@@ -632,6 +647,8 @@ def main() -> None:
         "lr": args.lr,
         "vf_coef": args.vf_coef,
         "plan_head": bool(args.plan_head),
+        "action_order": args.action_order,
+        "n_params": sum(p.numel() for p in model.parameters()),
         "plan_coef": args.plan_coef,
         "seed": args.seed,
         "best_val_joint": best_joint,
