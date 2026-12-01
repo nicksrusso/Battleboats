@@ -113,6 +113,18 @@ class PlanMasks:
             m[0, BUILD] = False
         return m
 
+    def verbs_any(self) -> torch.Tensor:
+        # an active plan is legal at some port, so build_ship stays legal
+        return self.base.verbs_any()
+
+    def assets_for(self, verb_idx) -> torch.Tensor:
+        m = self.base.assets_for(verb_idx)
+        if self.active and int(verb_idx) == BUILD:
+            for a in range(m.shape[1]):
+                if a not in self.plan_ports:
+                    m[0, a] = False
+        return m
+
     def target_for(self, verb_name: str, asset_idx) -> torch.Tensor:
         m = self.base.target_for(verb_name, asset_idx)
         if verb_name == "build_ship" and self.active and int(asset_idx) in self.plan_ports:

@@ -70,6 +70,7 @@ VERB_NAMES = [
     "endturn",  # EndTurnAction       -> target: none; always-legal escape hatch
 ]
 VERB_TO_IDX = {name: i for i, name in enumerate(VERB_NAMES)}
+assert VERB_TO_IDX["move"] == 0
 NUM_VERBS = len(VERB_NAMES)
 
 # Verbs whose target needs a sub-head. The rest (capture/load/unload/endturn) have
@@ -78,6 +79,12 @@ VERBS_WITH_TARGET = ("attack", "move", "build_ship", "build_port")
 
 NUM_DIRECTIONS = 4  # N/E/S/W — Manhattan movement is 4-directional (move + build_port)
 NUM_SHIP_TYPES = 8  # ShipType enum cardinality (build_ship target)
+
+# Factorization order of the action triple (PolicyNetwork(action_order=...)).
+#   asset_first: log pi(a|s) + log pi(v|s,a) + log pi(t|s,a,v)   (original)
+#   verb_first:  log pi(v|s) + log pi(a|s,v) + log pi(t|s,v,a)
+ACTION_ORDERS = ("asset_first", "verb_first")
+MOVE_VERB = 0  # VERB_NAMES.index("move"), asserted below
 
 
 # =============================================================================
@@ -149,6 +156,32 @@ class CategoricalHead(nn.Module):
         return logits.masked_fill(~legal_mask, float("-inf"))
 
 
+def _deep_mlp(in_dim: int, hidden: int, out_dim: int, layers: int) -> nn.Sequential:
+    mods = []
+    d = in_dim
+    for _ in range(layers):
+        mods += [nn.Linear(d, hidden), nn.ReLU()]
+        d = hidden
+    mods.append(nn.Linear(d, out_dim))
+    return nn.Sequential(*mods)
+
+
+class DeepPointerHead(PointerHead):
+    """PointerHead with a deeper query MLP (verb-first move-asset head)."""
+
+    def __init__(self, cond_dim: int, d_model: int, hidden: int, layers: int = 2):
+        nn.Module.__init__(self)
+        self.query_mlp = _deep_mlp(cond_dim, hidden, d_model, layers)
+
+
+class DeepCategoricalHead(CategoricalHead):
+    """CategoricalHead with a deeper MLP (verb-first move-target head)."""
+
+    def __init__(self, cond_dim: int, num_options: int, hidden: int, layers: int = 2):
+        nn.Module.__init__(self)
+        self.mlp = _deep_mlp(cond_dim, hidden, num_options, layers)
+
+
 class TargetHead(nn.Module):
     """Head T — routes to a target sub-head by the sampled verb (§5).
 
@@ -218,6 +251,9 @@ class PolicyNetwork(nn.Module):
         skill_count: int = 0,
         globals_dim: int = GLOBALS_DIM,
         plan_types: int = 0,
+        action_order: str = "asset_first",
+        move_hidden: int = 0,
+        move_layers: int = 2,
     ):
         super().__init__()
         self.d_model = d_model
@@ -252,10 +288,26 @@ class PolicyNetwork(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
 
         # --- Heads ---
-        # Head A conditions on the pooled context only (d_model).
-        self.head_asset = PointerHead(cond_dim=d_model, d_model=d_model)
-        # Head V conditions on [context, e_asset] (2*d_model).
-        self.head_verb = CategoricalHead(cond_dim=2 * d_model, num_options=NUM_VERBS)
+        if action_order not in ACTION_ORDERS:
+            raise ValueError(f"action_order must be one of {ACTION_ORDERS}, got {action_order!r}")
+        self.action_order = action_order
+        self.move_hidden = int(move_hidden)
+        self.move_layers = int(move_layers)
+        if action_order == "asset_first":
+            # Head A conditions on the pooled context only (d_model).
+            self.head_asset = PointerHead(cond_dim=d_model, d_model=d_model)
+            # Head V conditions on [context, e_asset] (2*d_model).
+            self.head_verb = CategoricalHead(cond_dim=2 * d_model, num_options=NUM_VERBS)
+        else:
+            # Verb first: Head V on the context; then a verb-conditioned pointer
+            # over assets ([context, e_verb] -> query); move gets its own deeper
+            # asset query and a deeper direction head (move_hidden wide,
+            # move_layers hidden layers; 0 = 2*d_model).
+            mh = self.move_hidden or 2 * d_model
+            self.vf_verb = CategoricalHead(cond_dim=d_model, num_options=NUM_VERBS)
+            self.vf_asset = PointerHead(cond_dim=2 * d_model, d_model=d_model)
+            self.vf_move_asset = DeepPointerHead(2 * d_model, d_model, hidden=mh, layers=self.move_layers)
+            self.vf_move_target = DeepCategoricalHead(3 * d_model, NUM_DIRECTIONS, hidden=mh, layers=self.move_layers)
         # Learned verb embedding, so Head T can be fed e_verb (the sampled verb)
         # rather than a raw index — gives the target heads a dense prefix signal.
         self.verb_embedding = nn.Embedding(NUM_VERBS, d_model)
@@ -426,6 +478,8 @@ class PolicyNetwork(nn.Module):
         """
         # B = how many boards at once. Live rollout is B=1, but we keep the batch
         # axis explicit so the exact same code path also runs batched.
+        if self.action_order == "verb_first":
+            return self._act_verb_first(tokens, pad_mask, masks, skill_idx, globals)
         B = tokens.shape[0]
         if globals is None:
             globals = getattr(masks, "globals", None)
@@ -520,6 +574,8 @@ class PolicyNetwork(nn.Module):
         no-target verbs, logp (B,), value (B,), and the per-row masks used
         (asset_masks, verb_mask, target_masks) for the rollout buffer.
         """
+        if self.action_order != "asset_first":
+            raise NotImplementedError("act_batch supports action_order='asset_first' only")
         B, N = tokens.shape[0], tokens.shape[1]
         dev = tokens.device
         embeddings, context = self.encode(tokens, pad_mask, globals)
@@ -632,6 +688,10 @@ class PolicyNetwork(nn.Module):
             globals = getattr(masks, "globals", None)
         embeddings, context = self.encode(tokens, pad_mask, globals)
         context = self._with_skill(context, skill_idx, B)
+        if self.action_order == "verb_first":
+            return self._evaluate_verb_first(
+                embeddings, context, asset_idx, verb_idx, target_idx, masks, return_factors
+            )
 
         # --- Asset factor: score the batch, then read off the STORED idx's log-prob
         # (and entropy). No sampling — the action already happened during rollout.
@@ -681,6 +741,132 @@ class PolicyNetwork(nn.Module):
                 "context": context,
             }
         return joint_logprob, entropy, value
+
+
+    # --- Verb-first factorization ------------------------------------------------
+    def _vf_asset_logits(self, verb_name: str, cond2, embeddings, mask):
+        head = self.vf_move_asset if verb_name == "move" else self.vf_asset
+        return head(cond2, embeddings, mask)
+
+    def _vf_target_logits(self, verb_name: str, cond3, mask, embeddings):
+        if verb_name == "move":
+            return self.vf_move_target(cond3, mask)
+        return self.head_target(verb_name, cond3, mask, embeddings)
+
+    @staticmethod
+    def _rows_by_move(verb_idx: torch.Tensor):
+        is_move = verb_idx == MOVE_VERB
+        return (
+            ("move", is_move.nonzero(as_tuple=True)[0]),
+            ("other", (~is_move).nonzero(as_tuple=True)[0]),
+        )
+
+    def _act_verb_first(self, tokens, pad_mask, masks, skill_idx, globals):
+        """act() for action_order='verb_first' (B=1 rollout): verb, then asset, then target."""
+        B = tokens.shape[0]
+        if globals is None:
+            globals = getattr(masks, "globals", None)
+        embeddings, context = self.encode(tokens, pad_mask, globals)
+        context = self._with_skill(context, skill_idx, B)
+        verb_dist = masked_categorical(self.vf_verb(context, masks.verbs_any()))
+        verb_idx = self._pick(verb_dist)
+        lp_v = verb_dist.log_prob(verb_idx)
+        e_verb = self.verb_embedding(verb_idx)
+        verb_name = VERB_NAMES[verb_idx.item()]
+        cond2 = torch.cat([context, e_verb], dim=-1)
+        asset_dist = masked_categorical(self._vf_asset_logits(verb_name, cond2, embeddings, masks.assets_for(verb_idx)))
+        asset_idx = self._pick(asset_dist)
+        lp_a = asset_dist.log_prob(asset_idx)
+        e_asset = embeddings[torch.arange(B), asset_idx]
+        self.last_hull_explored = False
+        if verb_name in VERBS_WITH_TARGET:
+            cond3 = torch.cat([context, e_asset, e_verb], dim=-1)
+            target_mask = masks.target_for(verb_name, asset_idx)
+            target_dist = masked_categorical(self._vf_target_logits(verb_name, cond3, target_mask, embeddings))
+            target_idx = self._pick(target_dist)
+            lp_t = target_dist.log_prob(target_idx)
+            if verb_name == "build_ship":
+                legal = target_mask.reshape(B, -1)
+                target_idx, lp_t, explored = self._explore_hull(target_dist, legal, target_idx)
+                self.last_hull_explored = bool(explored.any())
+                self._count_hulls(target_idx.tolist(), explored.tolist())
+        else:
+            target_idx = None
+            lp_t = torch.zeros(B, device=tokens.device)
+        return asset_idx, verb_idx, target_idx, lp_v + lp_a + lp_t, self.value(context)
+
+    def _evaluate_verb_first(self, embeddings, context, asset_idx, verb_idx, target_idx, masks, return_factors):
+        """evaluate_actions() for action_order='verb_first' (parallel, stored triples)."""
+        B = embeddings.shape[0]
+        dev = embeddings.device
+        verb_dist = masked_categorical(self.vf_verb(context, masks.verbs_any()))
+        lp_v = verb_dist.log_prob(verb_idx)
+        ent_v = verb_dist.entropy()
+        e_verb = self.verb_embedding(verb_idx)
+        cond2 = torch.cat([context, e_verb], dim=-1)
+        asset_mask = masks.assets_for(verb_idx)
+        lp_a = torch.zeros(B, device=dev)
+        ent_a = torch.zeros(B, device=dev)
+        for name, rows in self._rows_by_move(verb_idx):
+            if rows.numel() == 0:
+                continue
+            dist = masked_categorical(self._vf_asset_logits(name, cond2[rows], embeddings[rows], asset_mask[rows]))
+            lp_a[rows] = dist.log_prob(asset_idx[rows])
+            ent_a[rows] = dist.entropy()
+        e_asset = embeddings[torch.arange(B, device=dev), asset_idx]
+        cond3 = torch.cat([context, e_asset, e_verb], dim=-1)
+        lp_t = torch.zeros(B, device=dev)
+        ent_t = torch.zeros(B, device=dev)
+        for verb_name in VERBS_WITH_TARGET:
+            rows = (verb_idx == VERB_TO_IDX[verb_name]).nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            sub_mask = masks.target_for(verb_name, asset_idx)[rows]
+            sub_emb = embeddings[rows] if verb_name == "attack" else None
+            dist = masked_categorical(self._vf_target_logits(verb_name, cond3[rows], sub_mask, sub_emb))
+            lp_t[rows] = dist.log_prob(target_idx[rows])
+            ent_t[rows] = dist.entropy()
+        joint = lp_v + lp_a + lp_t
+        entropy = ent_v + ent_a + ent_t
+        value = self.value(context)
+        if return_factors:
+            return joint, entropy, value, {
+                "ent_asset": ent_a,
+                "ent_verb": ent_v,
+                "ent_target": ent_t,
+                "context": context,
+                "lp_verb": lp_v,
+                "lp_asset": lp_a,
+                "lp_target": lp_t,
+            }
+        return joint, entropy, value
+
+    @torch.no_grad()
+    def greedy_verb_first(self, tokens, pad_mask, globals, masks):
+        """Free-running greedy (asset, verb, target) for verb_first, batched."""
+        B = tokens.shape[0]
+        dev = tokens.device
+        embeddings, context = self.encode(tokens, pad_mask, globals)
+        context = self._with_skill(context, 0, B)
+        v_hat = self.vf_verb(context, masks.verbs_any()).argmax(dim=-1)
+        e_verb = self.verb_embedding(v_hat)
+        cond2 = torch.cat([context, e_verb], dim=-1)
+        amask = masks.assets_for(v_hat)
+        a_hat = torch.zeros(B, dtype=torch.long, device=dev)
+        for name, rows in self._rows_by_move(v_hat):
+            if rows.numel():
+                a_hat[rows] = self._vf_asset_logits(name, cond2[rows], embeddings[rows], amask[rows]).argmax(dim=-1)
+        e_asset = embeddings[torch.arange(B, device=dev), a_hat]
+        cond3 = torch.cat([context, e_asset, e_verb], dim=-1)
+        t_hat = torch.full((B,), -1, dtype=torch.long, device=dev)
+        for verb_name in VERBS_WITH_TARGET:
+            rows = (v_hat == VERB_TO_IDX[verb_name]).nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            sub_mask = masks.target_for(verb_name, a_hat)[rows]
+            sub_emb = embeddings[rows] if verb_name == "attack" else None
+            t_hat[rows] = self._vf_target_logits(verb_name, cond3[rows], sub_mask, sub_emb).argmax(dim=-1)
+        return a_hat, v_hat, t_hat
 
 
 def masked_categorical(logits: torch.Tensor, mask: Optional[torch.Tensor] = None):
