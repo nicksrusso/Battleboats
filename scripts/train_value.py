@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader  # noqa: E402
 from battleboats.training.value_data import ValueCache, ValueDataset, build_value_cache, collate_value, position_weight, value_metrics  # noqa: E402
 from battleboats.training.value_eval import Baselines, evaluate_split, format_report, move_batch, predict, resolve_device  # noqa: E402
 from battleboats.training.value_net import ValueNet, count_params, save_value_checkpoint  # noqa: E402
+from battleboats import tracking  # noqa: E402
 
 try:  # tensorboard is optional (not in the poetry env today)
     from torch.utils.tensorboard import SummaryWriter  # type: ignore
@@ -157,6 +158,8 @@ def main(argv=None) -> int:
               "; ".join(f"{k} acc {m.get('sign_acc', float('nan')):.3f} brier {m.get('brier', float('nan')):.4f}" for k, m in bl.items()), flush=True)
 
     tb = SummaryWriter(str(run_dir / "tb")) if SummaryWriter is not None else None
+    wb = tracking.get_tracker(prefix="value")
+    wb.summary({"train_config": cfg}, prefix="value")
     aux_w = float(tc.get("aux_weight", 0.0))
     t_start = time.time()
     stopped_early = False
@@ -184,6 +187,7 @@ def main(argv=None) -> int:
                "epoch_s": round(epoch_s, 1), "eval_s": round(ev_s, 1),
                "time": datetime.now(ZoneInfo("America/Chicago")).strftime("%H:%M:%S %Z")}
         append_csv(run_dir / "metrics.csv", row)
+        wb.log(row, step=step)
         if tb:
             for k in ("train_mse", "val_mse", "val_acc", "val_brier", "val_logloss"):
                 if row[k] is not None:
@@ -245,6 +249,7 @@ def main(argv=None) -> int:
                 rate = (i + 1) / max(1e-9, time.time() - t_ep)
                 row = {"epoch": epoch, "step": step, "lr": opt.param_groups[0]["lr"], "loss": loss.item(), "mse": mse.item(), "aux": aux_l.item(), "steps_per_s": round(rate, 2)}
                 append_csv(run_dir / "train_log.csv", row)
+                wb.log(row, step=step, prefix="value_step")
                 print(f"  ep {epoch} step {step} ({i+1}/{steps_per_epoch}) loss {loss.item():.4f} mse {mse.item():.4f} {rate:.2f} it/s", flush=True)
                 if tb:
                     tb.add_scalar("train/loss", loss.item(), step)
@@ -283,6 +288,7 @@ def main(argv=None) -> int:
             print(txt, flush=True)
             summary[f"{split}_gate"] = res.get("gate", {}).get("pass")
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    wb.summary(summary)
     print(f"[done] {json.dumps(summary, default=str)}", flush=True)
     if tb:
         tb.close()

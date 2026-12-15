@@ -86,3 +86,36 @@ same seed and game count so results are comparable.
 
 Reference, plan-head iter2 (`runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt`),
 from its earlier `eval100_iter2`: teacher score 0.355, others 0.27, random 0.965.
+
+## Weights & Biases logging
+
+Every `scripts/experiment.py` run logs to wandb project `battleboats` by default:
+
+- run name `<experiment> <timestamp>`, group `<experiment>`, tags = experiment name
+- config: the resolved experiment config, config path, git commit/dirty, run dir,
+  hardware and seeds
+- per-epoch / per-step metrics from `scripts/train_value.py` (prefix `value/`,
+  step rows `value_step/`) and `scripts/train_tactical_bc.py` (prefix `bc/`).
+  Step subprocesses append to `<run_dir>/tracking_metrics.jsonl`; the runner
+  forwards those rows to the wandb run after each step and at the end.
+- final summary: status, wall time, `final_metrics` (incl. standard eval) and
+  every `summary.json` / `metrics.json` under the run dir
+- `run.json` and `config.yaml` are saved as run files. Checkpoints are never
+  uploaded.
+
+The wandb URL is printed, written to `<run_dir>/wandb_url.txt` and stored in
+`run.json` as `wandb_url`. The x axis for trainer rows is `trainer_step`.
+
+Turn it off with `--no-wandb` or `WANDB_MODE=disabled`. If wandb is missing,
+not logged in or unreachable, the runner prints a `[wandb] warning:` and the
+experiment continues untracked. Tests force `WANDB_MODE=disabled`
+(`tests/conftest.py`). Scripts run outside `experiment.py` do not log.
+
+Backfill a finished run dir (read-only on the source):
+
+```bash
+python scripts/wandb_backfill.py runs/value_net_v0.6.0_discounted/20261215_121736
+```
+
+It uploads `config.yaml`, `metrics.csv` / `train_log.csv` rows as a time series
+and `summary.json` plus eval JSONs.

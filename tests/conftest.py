@@ -18,6 +18,9 @@ MAP_JSON = (
 
 
 def pytest_configure(config) -> None:
+    # Tests never talk to Weights & Biases.
+    os.environ["WANDB_MODE"] = "disabled"
+    os.environ.pop("BATTLEBOATS_TRACK_FILE", None)
     # Under pytest-xdist (-n N) every worker is its own process. One torch
     # thread each keeps N workers from oversubscribing the CPU.
     if os.environ.get("PYTEST_XDIST_WORKER"):
