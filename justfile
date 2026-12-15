@@ -52,4 +52,4 @@ python-only:
     rm -rf "$tmp"
 
 ui port="8765":
-    {{run}} scripts/play_vs_agent.py --checkpoint-dir runs --port {{port}}
+    {{run}} scripts/play.py --checkpoint-dir runs --port {{port}}

@@ -114,88 +114,30 @@ CI is one job that builds the Rust extension and runs the fast suite once. `just
 Local page, one game at a time. Pick a side and an opponent: random, the tactical agent, the scripted agent, or any `.pt` checkpoint under `--checkpoint-dir`.
 
 ```bash
-poetry run python scripts/play_vs_agent.py --checkpoint-dir runs --port 8765
+poetry run python scripts/play.py --checkpoint-dir runs --port 8765
 # or: just ui
 # reference engine instead of Rust: add --backend python
 ```
 
 Open the printed URL (`http://127.0.0.1:8765` by default). Fog of war applies to the human. The tactical and scripted agents are fog-limited too. A checkpoint uses the same masked policy as training. `--device auto` picks the ROCm GPU when the wheel can see it.
 
-# Sandbox curriculum
+# Training pipelines
 
-One shared pointer net with no skill input (`skill_count=0`), the same asset, verb, and target heads as the full game. Sandboxes are a warm-up, all mixed in every update and sampled with an equal decision budget: merchant (load, then unload at home), builder (deliver cash with a merchant, then buy a ship), landing (capture the enemy home under real fog; the enemy has no ships), scouting (find a hidden enemy ship; the reward is +1 scaled by the horizon still left, and the episode ends on detection), combat against a scripted-agent enemy of the same type, one sandbox per hull, and one build drill per buildable hull (`build_merchant`, `build_landing`, `build_destroyer`, `build_submarine`, `build_cruiser`, `build_battleship`, `build_carrier`, `build_builder`). Cash in a build drill starts one home-port income tick below that hull's cost and is clamped there, so the learner has to EndTurn before the buy and a dearer hull never becomes legal. The cue is a visible enemy ship of the target type, because several hulls share a price and there is no skill embedding. Buying that hull pays more the sooner it happens after the hull is affordable; any other purchase pays 0 and ends the episode. The haul-then-buy builder drill stays. Small boards weaken the scripted-agent combat enemy; 10×10 uses full strength. Ship type is the ordinary observation token, not a task id. A drill pays its full reward when the task is finished on turn 0 and less on every later game turn (not per move): linearly down to `reward_decay.floor` at `reward_decay.horizon` turns, or at that drill's own turn limit when the horizon is 0. Scouting and the build drills already did this; merchant, the haul-then-buy builder, landing, and combat use the same clock. Combat still pays only the change in relative power, with each change scaled by the turn it happened, and a kill is not a win. Finishing before the horizon pays more than stalling. Full-game self-play stays the terminal ±1. Each sandbox's rewards are divided by `max(1, |mean|, std)` of its discounted returns, so a larger return cannot own the gradient. Merchant, builder, landing, scouting, and each build drill advance from 3×3 toward 10×10 when 64 on-size episodes are at least 0.80, and only after 3 updates. A build drill counts as a success when the cued hull was bought, same bar as the other goal drills. Combat is not scored or gated on a kill: the episode runs a fixed number of turns and the reward is the change in relative combat power. A combat drill is done when the moving average of that per-update reward and of value loss have each improved by less than 2% over the last 10 smoothed updates, after a minimum number of episodes. Once a combat drill passes, it stays passed for that size. A size advances when every drill is done by its own rule, or when `max_updates_per_size` (150) trips and a warning is logged. About 15% of episodes rehearse a smaller cleared board, and about 20% mix another smaller board. Each update logs success rate and mean reward per sandbox. Startup prints whether wandb is on. Default device is cpu.
+Maintained entry points are listed by `poetry run python scripts/bb.py --list` (see `docs/cli.md`).
+Experiments run from versioned configs through `scripts/experiment.py` (see `docs/experiments.md`).
 
-```bash
-poetry run python scripts/train_sandboxes.py --config configs/sandboxes.yaml --device cpu
-poetry run python scripts/train_sandboxes.py --config configs/sandboxes_smoke.yaml --device cpu
-poetry run python scripts/train_selfplay.py --config configs/selfplay.yaml \
-    --init-checkpoint runs/sandboxes/latest.pt --device cpu
-```
+- Scripted agent (FogCommander, six doctrines): `scripts/eval_scripted_agent.py`, design in `docs/scripted_agent.md`.
+- Value net: `scripts/harvest_value.py`, `scripts/build_value_cache.py`, `scripts/train_value.py`, `scripts/eval_value.py`; see `docs/value_net.md`.
+- BC / plan-head clones: `scripts/harvest_doctrine_bc.py`, `scripts/dagger_doctrine_bc.py`, `scripts/train_tactical_bc.py`, `scripts/eval_doctrine_bc.py`.
+- MCTS + value net: `scripts/eval_mcts_vs_doctrines.py`.
+- LLM harness: `battleboats/llm/`, `scripts/llm_selfplay.py`.
 
-`runs/sandboxes/latest.pt` is the handoff. Self-play loads that file's `model_config` directly, so there is no shape change. Per sandbox: `runs/sandboxes/<skill>/size_<N>.pt` and `final.pt`. Rates: `runs/sandboxes/summary.json`. `wandb: true` or `BATTLEBOATS_WANDB=1` logs to project `battleboats-skill-pipeline`, including `<skill>/success_rate`, `<skill>/mean_reward`, and `<skill>/gate`. The process prints `[wandb] on ...` or `[wandb] off ...` either way. A missing wandb install or login does not stop training.
-
-A fresh sandbox run (the previous one lives in `runs/sandboxes`):
-
-```bash
-rm -rf runs/sandboxes && poetry run python scripts/train_sandboxes.py --config configs/sandboxes.yaml --device cpu --no-resume
-```
-
-# Skill pipeline
-
-One policy, the same observation and action heads as the full game. Sandboxes cover move, merchant haul, buying a ship, combat, landing/capture, building a port, and an opening that buys a landing ship and captures the enemy home from an empty fleet. An update interleaves all of them (equal decisions, advantages normalized per task) so a later skill cannot erase an earlier one. The full-game stages keep mixing those episodes in and score wins against a random opponent and the scripted agent. A stage promotes only when its measured rates clear the config thresholds.
-
-The policy to load is `runs/skill_pipeline/final.pt`. `runs/skill_pipeline/latest.pt` is the resume point.
-
-```bash
-poetry install
-poetry run python scripts/train_skill_pipeline.py --config configs/skill_pipeline.yaml
-```
-
-Smoke (one interleaved update, one full-game mix update, CPU, missed gates still hand off):
-
-```bash
-poetry run python scripts/train_skill_pipeline.py --config configs/skill_pipeline_smoke.yaml
-```
-
-Weights & Biases is off unless `wandb: true` is set in the config or `BATTLEBOATS_WANDB=1`. If wandb is not installed or not logged in, training continues and prints a warning. `device: auto` uses the GPU when `torch.cuda.is_available()` (ROCm reports the AMD card as cuda). Rollouts are single-process Python, so a GPU only shortens the PPO step; CPU is the expected desktop path. A skill or full-game update is about 5–8 seconds on a 4-core CPU (the rollout is single-process Python; a GPU only shortens the PPO step). `configs/skill_pipeline.yaml` early-stops when a gate clears. On that VM the skill stage cleared in 15 updates, opening in 25, 6×6 in 15, and 8×8 in 35, which is roughly 15 minutes all together. If a stage runs out its budget (80 / 40 / 80 / 40 updates) expect under an hour on CPU.
-
-The pipeline resumes from `runs/skill_pipeline/state.json`. `--no-resume` starts over. `--allow-unmet` continues after a missed gate; otherwise the process exits 2. `--init-checkpoint` warm-starts the first stage. `--device` overrides the yaml.
-
-The older sequential curriculum is still there (`scripts/train_curriculum.py`, `configs/curriculum.yaml`). It trains one skill to completion before the next, which is the forgetting mode the pipeline is meant to replace.
-
-```bash
-poetry run python scripts/train_curriculum.py --config configs/curriculum.yaml
-poetry run python scripts/train_curriculum.py --config configs/curriculum_smoke.yaml
-```
-
-Resume is on by default (`runs/curriculum/state.json`). `--no-resume` starts over. `--allow-unmet` hands a checkpoint on even if the gate is missed; otherwise the process exits 2. `--init-checkpoint` warm-starts stage 0. `--device auto` overrides the yaml.
-
-Checkpoints are `{model_state, model_config}` only. They do not store an opponent id or a rating, so a later quality-diversity run can load a curriculum `latest.pt` directly.
-
-# Self-play
-
-After the curriculum, train the full game against the last few snapshots. Most games sample that ring uniformly. A fraction (`random_opponent_frac`) are vs a random agent so the value head still sees decisive games. This is not a league: no Elo, no PFSP, no exploiters. `RecentSnapshots.sample` is the function a quality-diversity archive would replace. `max_turns` is 80 and `max_steps` is 3000, so a game can reach the turn cap. The old 400-step limit was cutting games off near turn 45. The update still caps how many games it starts, not the steps inside one game.
-
-```bash
-poetry run python scripts/train_selfplay.py --config configs/selfplay.yaml
-poetry run python scripts/train_selfplay.py \
-    --config configs/selfplay_smoke.yaml \
-    --init-checkpoint path/to/warmstart.pt
-```
-
-Self-play configs no longer point at a default warm start. Pass `--init-checkpoint` to resume from a policy; otherwise training starts from a random policy. Pre-v0.5.0 official weights and run directories were archived in `~/Desktop/repos/battleboats_archive/runs_pre_v0.5.0_20261124.tar.zst` (see `docs/model_versions.md`).
-
-Full-game self-play collects in worker processes. `num_workers` processes (7 in `configs/selfplay_bigmaps.yaml`) each run at `collect_threads` torch threads (1) and keep `games_per_worker` games (8) open, batching one forward pass per network per round. PPO runs in the main process at `ppo_threads` (8). Each update records exactly `rollout_decisions` learner decisions. A game still running at the cap is cut, its last step is bootstrapped with the current V(s) of the learner's next decision, and it continues in the next update with the new weights, so a long 48x24 game spans many updates. `num_workers: 0` plays in the main process. `dropout` (0.0 by default) overrides the checkpoint's dropout after loading, so the PPO re-score matches the eval-mode rollout; weights load unchanged. Each update logs `dec`, `env_steps`, `collect` and `ppo` seconds, and the hull mix the learner bought that update. Win and draw rates count only games that finished that update. The other trainers (sandboxes, curriculum) still collect in one process. `reward_shaping` (off unless `enabled: true`; on in `configs/selfplay_bigmaps_shaped.yaml`) adds small per-event rewards on the learner's own steps: ship bought (weight x hull cost / 250), cargo loaded and delivered (per 100 units), port built, and enemy non-home port captured (each port once per player per game). Per-component and total per-game caps keep one player's shaping under 0.4 a game, and each update logs `shape=` totals by component. Sandboxes keep their own drill rewards. A zero-sum `kill` component pays the sinker +weight x cost / 250 on the sinking attack and charges the owner the same amount on its previous transition (found by fleet diff at its next decision), with a symmetric per-game cap outside `total_cap`. `fleet_starts` (on in `configs/selfplay_bigmaps_shaped_fleets.yaml`, prob 0.333) gives both sides the same random fleet near their homes. Each update logs attacks/sinks for both seats (`atk=`), hulls sunk and lost, results by start type, and the mean per-game minimum fleet distance. `landing_progress` is potential-based shaping, phi = -weight x min(D, norm) / norm, where D is the water distance from the nearest own landing ship to the enemy home, norm is the home-to-home water distance, and no landing ship counts as D = norm. Each learner transition gets phi' - phi, so retreating or losing the ship gives the progress back. `fleet_starts.landing_forward_prob` places both sides' landing ships 5-7 water tiles from the enemy home. Both are on in `configs/selfplay_bigmaps_shaped_fleets_landing.yaml`, and each update logs `land=` (landing ships alive, min distance, capture attempts/captures/home captures for both seats). The GPU stays unused: the network is a small transformer (`d_model` 64).
-
-```bash
-poetry run python scripts/eval_agent.py \
-    --checkpoint runs/selfplay/latest.pt --opponent scripted_agent --games 40
-```
-
-`--opponent scripted_agent` (also in `scripts/play.py` and the play UI) is a fog-limited scripted agent with six sampled doctrines, built from the Gemini 4 Carbon pseudocode. It reads only its seat's information. `scripts/eval_scripted_agent.py` plays it against itself, the tactical agent, and random, and `scripts/harvest_tactical.py --labeler scripted_agent` harvests its decisions. The old full-information baseline named `scripted` has been removed; that name is rejected and is not an alias. Design, fog leaks found, deviations, and results: `docs/scripted_agent.md`.
+The old PPO self-play orchestration, sandbox curriculum and skill pipeline were removed.
+What remains for a future self-play league is the full-game env (`BattleboatsAEC`),
+the policy and checkpoint code, and a small tested PPO core:
+`battleboats/training/rollout.py`, `ppo_buffer.py`, `ppo_update.py`, `loop.py`.
 
 # God-mode MCTS leaf
 
-`battleboats/agents/godmode_mcts.py` evaluates leaves with the trained value net only (no hand-coded heuristic). Pass a checkpoint to `load_mcts_value_net` or to `scripts/benchmark_godmode_mcts.py --checkpoint` / `scripts/harvest.py --checkpoint`. Search can run on the Python engine or on a hydration-free `RustMctsEngine` wrapper around `battleboats_core.Game`; the leaf observation is `Game.observation(seat)` (parity-tested against `build_observation`, the same tensors harvest trained on). Leaves are scored in virtual-loss batches of 16–32 (one GPU forward per batch). Each leaf first takes a short tactical rollout (about 32 engine steps: landings head for the nearest enemy home/port, combat ships hunt threatening landings, others end the turn). A terminal during the rollout scores exactly ±1 or 0; otherwise the net scores the fogged observation of the side that faced the leaf, at the rollout end.
+`battleboats/agents/godmode_mcts.py` evaluates leaves with the trained value net only (no hand-coded heuristic). Pass a checkpoint to `load_mcts_value_net` or to `scripts/benchmark_godmode_mcts.py --checkpoint`. Search can run on the Python engine or on a hydration-free `RustMctsEngine` wrapper around `battleboats_core.Game`; the leaf observation is `Game.observation(seat)` (parity-tested against `build_observation`, the same tensors harvest trained on). Leaves are scored in virtual-loss batches of 16–32 (one GPU forward per batch). Each leaf first takes a short tactical rollout (about 32 engine steps: landings head for the nearest enemy home/port, combat ships hunt threatening landings, others end the turn). A terminal during the rollout scores exactly ±1 or 0; otherwise the net scores the fogged observation of the side that faced the leaf, at the rollout end.
 
-Older trainers (`scripts/train_ppo.py`, `train_landing.py`, `train_bc.py`, and the rest) still default to `--device cpu`. They accept `auto` and `cuda` as well. ROCm is `cuda`, not a separate device name.

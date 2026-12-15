@@ -1,8 +1,4 @@
-"""ppo selfplay stack tests. Merged from: test_selfplay_speedups, test_fleet_starts."""
-
-# ---- from tests/test_selfplay_speedups.py ----
-"""Rollout speedups: cached observation pieces, batched acting, exact-cap
-collection across worker processes, and the self-play knobs that use them."""
+"""PPO core and policy/observation speedups kept for RL fine-tuning and expert iteration."""
 
 import json
 import math
@@ -19,13 +15,11 @@ from battleboats.envs.battleboats_aec import BattleboatsAEC
 from battleboats.envs.map_pool import PoolSize, build_map_pool, episode_limits
 from battleboats.agents.random_agent import random_action
 from battleboats.training.checkpoints import load_checkpoint, model_config_of, save_checkpoint
-from battleboats.training.curriculum import ArchSpec
 from battleboats.training.loop import PPOHyper
 from battleboats.training.policy import PolicyNetwork, set_dropout
 from battleboats.training.ppo_buffer import RolloutBuffer
+from battleboats.training.ppo_update import ppo_update
 from battleboats.training.rollout import Transition, compute_gae
-from battleboats.training.selfplay import SelfPlayConfig, run_selfplay
-from battleboats.training.vec_collect import GameCollector, split_budget
 
 
 def _old_fourier_axis(coord, wavelengths, row, offset):
@@ -198,72 +192,7 @@ def test_dropout_override_keeps_checkpoint_loadable(tmp_path: Path) -> None:
     assert model_config_of(again)["dropout"] == 0.0
 
 
-def _collector(maps, info, net, **kw):
-    col = GameCollector(maps, info, model_config=model_config_of(net), seed=0, random_opponent_frac=0.5, **kw)
-    opp = _small_policy(9)
-    col.set_weights(net.state_dict(), {"update_00000": opp.state_dict()}, ["update_00000"])
-    return col
 
-
-def test_collector_caps_exactly_and_logps_replay(tmp_path: Path) -> None:
-    maps, info = _pool(tmp_path)
-    net = _small_policy(2)
-    col = _collector(maps, info, net, games=2)
-    res = col.collect(16)
-    assert res.decisions == 16
-    assert sum(len(s) for s in res.segments) == 16
-    for info_row in res.finished:
-        assert info_row["outcome"] in (-1.0, 0.0, 1.0)
-        assert info_row["map_size"] == "16x8"
-    buf = RolloutBuffer()
-    for s in res.segments:
-        buf.add(s)
-    for batch, masks in buf.iter_minibatches(16, shuffle=False):
-        with torch.no_grad():
-            lp, _e, val = net.evaluate_actions(
-                batch["tokens"], batch["pad_mask"], batch["asset_idx"], batch["verb_idx"],
-                batch["target_idx"], masks, skill_idx=batch["skill_idx"], globals=batch["globals"],
-            )
-        assert torch.allclose(lp, batch["logp_old"], atol=1e-4)
-        assert torch.allclose(val, batch["value_old"], atol=1e-4)
-
-
-def test_split_budget_sums() -> None:
-    assert split_budget(2048, 7) == [293] * 4 + [292] * 3
-    assert sum(split_budget(10, 3)) == 10
-
-
-def test_one_tiny_selfplay_update(tmp_path: Path) -> None:
-    cfg = SelfPlayConfig(
-        run_dir=tmp_path / "run",
-        device="cpu",
-        arch=ArchSpec(d_model=32, nhead=2, num_layers=1, dim_feedforward=64, dropout=0.0),
-        ppo=PPOHyper(epochs=1, minibatch_size=8),
-        map_pool=[PoolSize(16, 8, 2, ports=2)],
-        updates=1,
-        rollout_decisions=8,
-        max_turns=4,
-        max_steps=24,
-        snapshot_every=1,
-        num_workers=0,
-        games_per_worker=2,
-        ppo_threads=1,
-    )
-    assert run_selfplay(cfg)["ok"]
-    row = json.loads((tmp_path / "run" / "history.jsonl").read_text().splitlines()[-1])
-    assert row["update"] == 1
-    assert row["decisions"] == 8
-
-
-def test_bigmaps_config_collection_knobs() -> None:
-    from battleboats.training.selfplay import load_selfplay_config
-
-    root = Path(__file__).resolve().parents[1]
-    cfg = load_selfplay_config(root / "configs" / "selfplay_bigmaps.yaml")
-    assert (cfg.num_workers, cfg.games_per_worker, cfg.collect_threads, cfg.ppo_threads) == (7, 8, 1, 8)
-    assert cfg.dropout == 0.0
-    assert cfg.rollout_decisions == 2048
-    assert cfg.init_checkpoint is None
 
 
 def _record_dists(monkeypatch):
@@ -291,9 +220,13 @@ def test_act_batch_full_distributions_match_serial(tmp_path: Path, monkeypatch) 
     for k, steps in enumerate((0, 7, 18, 33, 47, 61, 80, 95)):
         env = _played_env([maps[k % len(maps)]], steps=steps, seed=steps + 2)
         masks_list.append(ActionMasks(env.engine, env._player_id(env.agent_selection)))
-    from battleboats.training.vec_collect import _batch_inputs
+    from torch.nn.utils.rnn import pad_sequence
 
-    tokens, pad, glob = _batch_inputs(masks_list)
+    toks = [m.tokens[0] for m in masks_list]
+    lengths = torch.tensor([t.shape[0] for t in toks])
+    tokens = pad_sequence(toks, batch_first=True)
+    pad = torch.arange(tokens.shape[1])[None, :] < lengths[:, None]
+    glob = torch.cat([m.globals for m in masks_list], dim=0)
     seen = _record_dists(monkeypatch)
     torch.manual_seed(3)
     out = net.act_batch(tokens, pad, masks_list, skill_idx=0, globals=glob)
@@ -354,88 +287,23 @@ def test_v001_checkpoint_loads_with_dropout_zero() -> None:
     assert torch.allclose(a, c, atol=1e-5)
 
 
-# ---- from tests/test_fleet_starts.py ----
-"""Fleet-start placement: config gates, and spawned ships can act on turn 0."""
+def test_ppo_update_runs_and_changes_weights(tmp_path: Path) -> None:
+    """Collect one rollout on the full-game env, then one clipped PPO update."""
+    from battleboats.training.rollout import collect_trajectory
 
-import json
-import random
-
-import pytest
-
-from battleboats.core.actions import MoveAction
-from battleboats.core.gameEngine import gameEngine
-from battleboats.envs.battleboats_aec import BattleboatsAEC
-from battleboats.envs.map_pool import PoolSize, build_map_pool
-from battleboats.training.fleet_starts import FleetStarts, apply_fleet_start
-
-ALWAYS = dict(prob=1.0, budget=1200, landing_prob=1.0, radius=6, landing_forward_prob=0.5)
-
-
-def _write_engine(tmp_path, w, h, ports, land=None, name="m.json"):
-    land = land if land is not None else [p for ps in ports.values() for p in ps]
-    path = tmp_path / name
-    path.write_text(json.dumps({"width": w, "height": h, "seed": 0, "land": land, "ports": ports}))
-    e = gameEngine(str(path))
-    e.reset(seed=0)
-    return e
-
-
-def _engine_from_path(path, seed=0):
-    env = BattleboatsAEC(path, max_turns=50)
-    env.reset(seed=seed)
-    return env.engine
-
-
-def test_defaults_and_allows():
-    fs = FleetStarts()
-    assert (fs.min_width, fs.min_height) == (16, 8)
-    assert not fs.allows(12, 6) and not fs.allows(16, 6) and not fs.allows(12, 8)
-    assert fs.allows(16, 8) and fs.allows(32, 16) and fs.allows(48, 24)
-    raw = FleetStarts.from_dict({"prob": 0.5, "min_width": 10, "min_height": 5})
-    assert (raw.min_width, raw.min_height) == (10, 5) and raw.allows(12, 6)
-    assert FleetStarts.from_dict({"prob": 0.5}).min_width == 16
-    with pytest.raises(ValueError):
-        FleetStarts.from_dict({"min_width": 0})
-
-
-def test_fleet_start_ships_act_on_turn_0(tmp_path):
-    e = _write_engine(tmp_path, 16, 8, {"0": [[1, 3], [5, 6]], "1": [[14, 4], [10, 1]]})
-    fleet = apply_fleet_start(
-        e, FleetStarts(prob=1.0, budget=1200, landing_prob=1.0, radius=6), random.Random(0)
-    )
-    assert fleet is not None
-    mine = [s for s in e.ships.values() if s.owner == 0]
-    assert mine and not any(s.bought_this_turn for s in mine)
-    assert any(isinstance(a, MoveAction) and e.ships[a.ship_id].owner == 0 for a in e.enumerate_legal(0))
-
-
-def test_small_board_gets_normal_start(tmp_path):
-    maps = build_map_pool(tmp_path / "maps", [PoolSize(12, 6, 3, ports=2)], seed=3, land_fraction=0.02)
-    for i in range(12):
-        eng = _engine_from_path(maps[i % len(maps)], seed=i)
-        before = [len(p.owned_ship_ids) for p in eng.players]
-        assert apply_fleet_start(eng, FleetStarts(**ALWAYS), random.Random(i)) is None
-        assert eng.fleet_start_forward is False
-        assert [len(p.owned_ship_ids) for p in eng.players] == before
-    eng = _engine_from_path(maps[0])
-    assert apply_fleet_start(eng, FleetStarts(**ALWAYS, min_width=12, min_height=6), random.Random(0)) is not None
-
-
-def test_big_board_unchanged_with_or_without_threshold(tmp_path):
-    maps = build_map_pool(tmp_path / "maps", [PoolSize(16, 8, 1, ports=2)], seed=3, land_fraction=0.02)
-    for i in range(5):
-        a = _engine_from_path(maps[0], seed=i)
-        b = _engine_from_path(maps[0], seed=i)
-        fa = apply_fleet_start(a, FleetStarts(**ALWAYS), random.Random(i))
-        fb = apply_fleet_start(b, FleetStarts(**ALWAYS, min_width=1, min_height=1), random.Random(i))
-        assert fa == fb and fa is not None
-        assert a.fleet_start_forward == b.fleet_start_forward
-
-        def positions(eng):
-            return sorted(
-                (eng.ships[s].type.name, eng.ships[s].position)
-                for p in eng.players
-                for s in p.owned_ship_ids
-            )
-
-        assert positions(a) == positions(b)
+    maps, _ = _pool(tmp_path)
+    net = _small_policy()
+    opp = _small_policy(3)
+    net.train()
+    env = BattleboatsAEC(maps[0], max_turns=30)
+    env.reset(seed=1)
+    traj, _info = collect_trajectory(net, opp, env, 0, random.Random(1))
+    assert len(traj) > 0
+    compute_gae(traj, gamma=0.99, lam=0.95)
+    buf = RolloutBuffer()
+    buf.add(traj)
+    before = [p.detach().clone() for p in net.parameters()]
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    stats = ppo_update(net, opt, buf, epochs=2, minibatch_size=16, device=torch.device("cpu"))
+    assert all(math.isfinite(float(v)) for v in stats.values() if isinstance(v, (int, float)))
+    assert any(not torch.equal(a, b) for a, b in zip(before, net.parameters()))

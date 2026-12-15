@@ -24,7 +24,6 @@ COMMANDS = {
     "runs-index": ("scripts.runs_index", "index run manifests"),
     # play
     "play": ("scripts.play", "play-vs-agent web UI (maps, opponents, LLM)"),
-    "play-vs-agent": ("scripts.play_vs_agent", "play-vs-agent web UI (checkpoint picker, --backend)"),
     # scripted agent
     "eval-scripted": ("scripts.eval_scripted_agent", "scripted agent vs doctrines/tactical/random"),
     # value net

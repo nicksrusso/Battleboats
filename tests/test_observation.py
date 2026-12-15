@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from battleboats.envs.factory import make_env
+from battleboats.envs.battleboats_aec import BattleboatsAEC
 from battleboats.envs.action_masks import ActionMasks
 from battleboats.envs.observation import (
     BOARD_SIZE_OFFSET,
@@ -46,7 +46,7 @@ V001_CANDIDATES = (
 
 def _tokens(tmp_path: Path, width: int, height: int):
     path = write_merchant_map(tmp_path / f"{width}x{height}.json", width, height)
-    env = make_env("full", path, max_turns=8)
+    env = BattleboatsAEC(path, max_turns=8)
     env.reset(seed=0)
     tokens = build_entity_tokens(env.engine, 0)
     refs = build_entity_refs(env.engine, 0)
@@ -178,7 +178,7 @@ def test_v001_checkpoint_widens_when_present() -> None:
 
 def test_build_globals_include_cash_turn_and_board_size(tmp_path: Path) -> None:
     path = write_merchant_map(tmp_path / "g.json", 16, 8)
-    env = make_env("full", path, max_turns=8)
+    env = BattleboatsAEC(path, max_turns=8)
     env.reset(seed=0)
     g = build_globals(env.engine, 0)
     assert g.shape == (GLOBALS_DIM,)
@@ -190,7 +190,7 @@ def test_build_globals_include_cash_turn_and_board_size(tmp_path: Path) -> None:
     np.testing.assert_allclose(g[7], 8 / POSITION_SCALE)
     # Wider board changes only the size slots, not cash or turn at reset.
     wide = write_merchant_map(tmp_path / "wide.json", 48, 24)
-    other = make_env("full", wide, max_turns=8)
+    other = BattleboatsAEC(wide, max_turns=8)
     other.reset(seed=0)
     gw = build_globals(other.engine, 0)
     np.testing.assert_allclose(gw[6], 48 / POSITION_SCALE)
@@ -202,7 +202,7 @@ def test_build_globals_include_cash_turn_and_board_size(tmp_path: Path) -> None:
 
 def test_policy_global_token_keeps_entity_indices(tmp_path: Path) -> None:
     path = write_merchant_map(tmp_path / "idx.json", 8, 8)
-    env = make_env("full", path, max_turns=8)
+    env = BattleboatsAEC(path, max_turns=8)
     env.reset(seed=0)
     masks = ActionMasks(env.engine, 0)
     policy = PolicyNetwork(
