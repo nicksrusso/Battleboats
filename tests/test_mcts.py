@@ -352,3 +352,135 @@ def test_rollout_stops_at_terminal_and_counts_steps() -> None:
     assert taken == 1
     assert dying.is_terminal()
     assert dying.steps == [["e"]]
+
+
+# ---- MCTS sign / backup / leaf shaping / progressive widening (Dec 15 audit) ----
+import json as _json
+
+from battleboats.agents.godmode_mcts import (  # noqa: E402
+    LeafConfig,
+    Node,
+    SearchStats,
+    _apply_virtual_loss,
+    _backprop,
+    _path_to,
+    _ucb1,
+    _undo_virtual_loss,
+    godmode_mcts_search_debug,
+)
+
+
+def _rust_available() -> bool:
+    try:
+        import battleboats_core  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _capture_position(tmp_path: Path):
+    """12x6 map, p0 Landing adjacent to p1's home: ['c', 0, 11, 5] wins at once."""
+    import battleboats_core
+    from battleboats.agents.rust_mcts_engine import RustMctsEngine
+
+    mp = tmp_path / "tiny.json"
+    mp.write_text(_json.dumps({"width": 12, "height": 6, "seed": 0, "land": [[0, 0], [11, 5]],
+                               "ports": {"0": [[0, 0]], "1": [[11, 5]]}}))
+    g = battleboats_core.Game(str(mp))
+    g.reset_from_scenario({
+        "seed": 7,
+        "map_path": str(mp),
+        "player_0": {"cash": 0, "ships": [{"type": "LANDING", "position": [10, 5]}]},
+        "player_1": {"cash": 0, "ships": [{"type": "DESTROYER", "position": [11, 3]}]},
+    })
+    return RustMctsEngine(g)
+
+
+def test_backprop_negamax_across_end_turn() -> None:
+    root = Node(None, None, 0, [])
+    mid = Node(root, ["e"], 1, [])  # opponent to move after our EndTurn
+    leaf = Node(mid, ["e"], 0, [])
+    _backprop(leaf, 0.7)  # value from leaf side (0)
+    assert leaf.total_value == pytest.approx(0.7)
+    assert mid.total_value == pytest.approx(-0.7)
+    assert root.total_value == pytest.approx(0.7)
+    assert root.visits == mid.visits == leaf.visits == 1
+
+
+def test_virtual_loss_is_undone_exactly() -> None:
+    root = Node(None, None, 0, [])
+    mid = Node(root, ["e"], 1, [])
+    leaf = Node(mid, ["m", 0, 1, 1], 1, [])
+    path = _path_to(leaf)
+    _apply_virtual_loss(path, 1.0)
+    _undo_virtual_loss(path, 1.0)
+    for n in path:
+        assert n.visits == 0 and n.total_value == 0.0
+
+
+def test_virtual_loss_makes_in_flight_child_worse_for_its_parent() -> None:
+    # Parent (side 0) picks between a same-side child and a child across EndTurn (side 1).
+    root = Node(None, None, 0, [])
+    same = Node(root, ["m", 0, 1, 1], 0, [])
+    other = Node(root, ["e"], 1, [])
+    root.children = [same, other]
+    for child in (same, other):
+        before = _ucb1(child, 10, 1.4) if child.visits else None
+        child.visits = 5
+        before = _ucb1(child, 10, 1.4)
+        _apply_virtual_loss(_path_to(child), 1.0)
+        after = _ucb1(child, 11, 1.4)
+        _undo_virtual_loss(_path_to(child), 1.0)
+        assert after < before, "virtual loss must discourage the in-flight child"
+
+
+needs_rust = pytest.mark.skipif(not _rust_available(), reason="battleboats_core not built")
+
+
+@needs_rust
+def test_batched_search_takes_immediate_home_capture(tmp_path: Path) -> None:
+    """Regression: with the default leaf batch of 32 the old virtual loss chose EndTurn."""
+    e = _capture_position(tmp_path)
+    assert ["c", 0, 11, 5] in [list(a) for a in e.enumerate_legal()]
+    for lb in (1, 32):
+        for roll in (0, 32):
+            action, _, stats = godmode_mcts_search_debug(
+                e, 0, random.Random(0), _tiny_net(), iterations=100, rollout_steps=roll, leaf_batch=lb
+            )
+            assert list(action) == ["c", 0, 11, 5], (lb, roll, action, stats)
+
+
+@needs_rust
+def test_leaf_scale_keeps_terminal_win_above_prediction(tmp_path: Path) -> None:
+    from battleboats.agents.godmode_mcts import _evaluate_batch
+
+    e = _capture_position(tmp_path)
+    sim = e.clone()
+    sim.step(["c", 0, 11, 5])
+    assert sim.is_terminal() and sim.winner == 0
+    vals = _evaluate_batch([sim, e.clone()], [0, 0], _tiny_net(), 0, leaf_cfg=LeafConfig(leaf_scale=0.5))
+    assert vals[0] == 1.0
+    assert abs(vals[1]) <= 0.5 + 1e-6
+
+
+@needs_rust
+def test_search_stats_count_terminal_leaves(tmp_path: Path) -> None:
+    e = _capture_position(tmp_path)
+    stats = SearchStats()
+    godmode_mcts_search_debug(e, 0, random.Random(0), _tiny_net(), iterations=64, rollout_steps=0,
+                              leaf_batch=8, stats=stats)
+    assert stats.simulations == 64
+    assert stats.terminal_leaves > 0
+    assert stats.terminal_leaves + stats.terminal_after_rollout + stats.net_leaves == 64
+
+
+@needs_rust
+def test_progressive_widening_limits_root_children_early(tmp_path: Path) -> None:
+    from battleboats.agents import godmode_mcts as gm
+
+    e = _capture_position(tmp_path)
+    root = gm._run_search(e, 0, random.Random(0), 4, 1.4, _tiny_net(), leaf_batch=1, rollout_steps=0,
+                          leaf_cfg=LeafConfig(pw_c=1.0, pw_min=1))
+    assert len(root.children) < len(e.enumerate_legal())
+    assert gm._best_child_by_visits(root, random.Random(0)).action_in is not None

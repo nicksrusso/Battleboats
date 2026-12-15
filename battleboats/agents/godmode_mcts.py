@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from battleboats.core.gameEngine import gameEngine
     from battleboats.training.value_net import ValueNet
 
-from battleboats.agents.rust_mcts_engine import current_player_of, observation_of, winner_of, wrap_engine
+from battleboats.agents.rust_mcts_engine import current_player_of, observation_of, turn_of, winner_of, wrap_engine
 from battleboats.agents.tactical_rollout import apply_tactical_rollout
 
 DEFAULT_C = math.sqrt(2)
@@ -46,6 +46,66 @@ ROLLOUT_STEP_BUDGET = 32
 _NET_CACHE: dict[tuple[str, str], "ValueNet"] = {}
 
 
+@dataclass(frozen=True)
+class LeafConfig:
+    """How a leaf value is turned into the backed-up search value.
+
+    * ``leaf_scale``: multiply the value-net output (in [-1, 1]) so a predicted
+      win is at most ``leaf_scale`` while a real terminal win stays +-1. With
+      the default 1.0 a saturated prediction (0.98) is nearly as good as a win.
+    * ``logit_temp``: if set, use ``tanh(logit / T)`` of the net's pre-tanh
+      logit instead of its output, so saturated 0.98 vs 0.995 still differ.
+    * ``turn_discount``: multiply every leaf (terminal included) by
+      ``gamma ** (turns elapsed since the root)`` so sooner wins score higher.
+    Defaults reproduce the original search.
+    """
+
+    leaf_scale: float = 1.0
+    logit_temp: Optional[float] = None
+    turn_discount: float = 1.0
+    # Progressive widening: a node may hold at most max(pw_min, ceil(pw_c * N**pw_alpha))
+    # children. None = expand every action before going deeper (original UCT).
+    pw_c: Optional[float] = None
+    pw_alpha: float = 0.5
+    pw_min: int = 2
+    # Order newly expanded actions by a one-ply value-net prior instead of list order.
+    prior: bool = False
+    # Rollout policy before the leaf: "tactical" (original short tactical policy)
+    # or "scripted" (fog scripted agent plays both sides for rollout_steps steps).
+    rollout_policy: str = "tactical"
+    rollout_doctrine: str = "BALANCED_ADAPTIVE"
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            self.leaf_scale == 1.0
+            and self.logit_temp is None
+            and self.turn_discount == 1.0
+            and self.pw_c is None
+            and not self.prior
+            and self.rollout_policy == "tactical"
+        )
+
+
+DEFAULT_LEAF = LeafConfig()
+
+
+@dataclass
+class SearchStats:
+    """Leaf accounting for one search (or accumulated over many)."""
+
+    simulations: int = 0
+    terminal_leaves: int = 0  # terminal at the leaf itself (in tree)
+    terminal_after_rollout: int = 0  # terminal only after the tactical rollout
+    net_leaves: int = 0
+
+    def add(self, other: "SearchStats") -> None:
+        self.simulations += other.simulations
+        self.terminal_leaves += other.terminal_leaves
+        self.terminal_after_rollout += other.terminal_after_rollout
+        self.net_leaves += other.net_leaves
+
+
 @dataclass
 class Node:
     """One node in the MCTS search tree."""
@@ -57,6 +117,8 @@ class Node:
     children: List["Node"] = field(default_factory=list)
     visits: int = 0
     total_value: float = 0.0  # from the perspective of side_to_move (negamax)
+    engine_turn: int = 0  # engine turn at this node (turn discount)
+    widened: bool = False  # progressive widening: untried actions already prior-ordered
 
 
 def load_mcts_value_net(checkpoint: str | Path, device: str = "auto") -> "ValueNet":
@@ -93,6 +155,8 @@ def _run_search(
     leaf_batch: int = DEFAULT_LEAF_BATCH,
     rollout_steps: int = ROLLOUT_STEP_BUDGET,
     virtual_loss: float = DEFAULT_VIRTUAL_LOSS,
+    leaf_cfg: LeafConfig = DEFAULT_LEAF,
+    stats: Optional[SearchStats] = None,
 ) -> Node:
     """Run UCT for `iterations` and return the populated root node.
 
@@ -111,7 +175,10 @@ def _run_search(
         action_in=None,
         side_to_move=player_id,
         untried_actions=list(engine.enumerate_legal(player_id=player_id)),
+        engine_turn=turn_of(engine),
     )
+    root_turn = turn_of(engine)
+    track = stats is not None or leaf_cfg.turn_discount != 1.0
 
     batch_size = max(1, int(leaf_batch))
     remaining = max(0, int(iterations))
@@ -121,17 +188,21 @@ def _run_search(
         jobs: list[tuple[Node, object, list[Node]]] = []
         for _ in range(take):
             sim = engine.clone()
-            leaf = _select(root, sim, c)
-            if not sim.is_terminal() and leaf.untried_actions:
+            leaf = _select(root, sim, c, rng, leaf_cfg, value_net)
+            if not sim.is_terminal() and leaf.untried_actions and _may_widen(leaf, leaf_cfg):
                 leaf = _expand(leaf, sim, rng)
             path = _path_to(leaf)
             _apply_virtual_loss(path, virtual_loss)
             jobs.append((leaf, sim, path))
         values = _evaluate_batch(
             [sim for _, sim, _ in jobs],
-            [leaf.side_to_move for leaf, _, _ in jobs],
+            [leaf_.side_to_move for leaf_, _, _ in jobs],
             value_net,
             rollout_steps,
+            leaf_cfg=leaf_cfg,
+            root_turn=root_turn,
+            stats=stats,
+            leaf_terminal=[sim.is_terminal() for _, sim, _ in jobs] if track else None,
         )
         for (leaf, _, path), value in zip(jobs, values):
             _undo_virtual_loss(path, virtual_loss)
@@ -151,6 +222,8 @@ def godmode_mcts_action(
     leaf_batch: int = DEFAULT_LEAF_BATCH,
     rollout_steps: int = ROLLOUT_STEP_BUDGET,
     virtual_loss: float = DEFAULT_VIRTUAL_LOSS,
+    leaf_cfg: LeafConfig = DEFAULT_LEAF,
+    stats: Optional[SearchStats] = None,
 ) -> "Action":
     """Run UCT from `engine`'s current state and return the best action for `player_id`.
 
@@ -174,6 +247,8 @@ def godmode_mcts_action(
         leaf_batch=leaf_batch,
         rollout_steps=rollout_steps,
         virtual_loss=virtual_loss,
+        leaf_cfg=leaf_cfg,
+        stats=stats,
     )
     return _best_child_by_visits(root, rng).action_in
 
@@ -189,6 +264,8 @@ def godmode_mcts_search(
     leaf_batch: int = DEFAULT_LEAF_BATCH,
     rollout_steps: int = ROLLOUT_STEP_BUDGET,
     virtual_loss: float = DEFAULT_VIRTUAL_LOSS,
+    leaf_cfg: LeafConfig = DEFAULT_LEAF,
+    stats: Optional[SearchStats] = None,
 ) -> tuple["Action", float]:
     """Run UCT and return (best_action, root_value).
 
@@ -209,6 +286,8 @@ def godmode_mcts_search(
         leaf_batch=leaf_batch,
         rollout_steps=rollout_steps,
         virtual_loss=virtual_loss,
+        leaf_cfg=leaf_cfg,
+        stats=stats,
     )
     root_value = root.total_value / root.visits if root.visits > 0 else 0.0
     return _best_child_by_visits(root, rng).action_in, root_value
@@ -225,6 +304,8 @@ def godmode_mcts_search_debug(
     leaf_batch: int = DEFAULT_LEAF_BATCH,
     rollout_steps: int = ROLLOUT_STEP_BUDGET,
     virtual_loss: float = DEFAULT_VIRTUAL_LOSS,
+    leaf_cfg: LeafConfig = DEFAULT_LEAF,
+    stats: Optional[SearchStats] = None,
 ) -> tuple["Action", float, List[dict]]:
     """Like `godmode_mcts_search`, but also returns the root child stats.
 
@@ -243,6 +324,8 @@ def godmode_mcts_search_debug(
         leaf_batch=leaf_batch,
         rollout_steps=rollout_steps,
         virtual_loss=virtual_loss,
+        leaf_cfg=leaf_cfg,
+        stats=stats,
     )
     root_value = root.total_value / root.visits if root.visits > 0 else 0.0
     return _best_child_by_visits(root, rng).action_in, root_value, root_child_stats(root)
@@ -295,29 +378,127 @@ def _path_to(node: Node) -> list[Node]:
     return path
 
 
+def _virtual_loss_delta(node: Node, amount: float) -> float:
+    """Signed change to ``node.total_value`` that lowers it for its selector.
+
+    A node is selected by its parent, which reads the child's stored value
+    directly when both have the same side to move and negated otherwise
+    (see ``_ucb1``). Lowering the child's value as the parent sees it means
+    subtracting ``amount`` for a same-side child and adding it for a child
+    across an EndTurn boundary. The root has no selector; its sign is moot.
+    """
+    if node.parent is None or node.side_to_move == node.parent.side_to_move:
+        return -amount
+    return amount
+
+
 def _apply_virtual_loss(path: list[Node], amount: float) -> None:
+    """Discourage re-selecting an in-flight path (leaf-parallel search).
+
+    The old code subtracted ``amount`` on every node. For a child reached by
+    EndTurn the parent negates the child's value, so that made the child look
+    BETTER while in flight and batched search piled visits onto EndTurn (with
+    the default batch of 32 it declined an immediate home capture and ended
+    its turn on the first action of every turn).
+    """
     for node in path:
         node.visits += 1
-        node.total_value -= amount
+        node.total_value += _virtual_loss_delta(node, amount)
 
 
 def _undo_virtual_loss(path: list[Node], amount: float) -> None:
     for node in path:
         node.visits -= 1
-        node.total_value += amount
+        node.total_value -= _virtual_loss_delta(node, amount)
 
 
-def _select(node: Node, engine: "gameEngine", c: float) -> Node:
+def _may_widen(node: Node, cfg: LeafConfig) -> bool:
+    """Progressive widening test: may ``node`` add another child?"""
+    if cfg.pw_c is None or not node.children:
+        return True
+    allowed = max(int(cfg.pw_min), math.ceil(float(cfg.pw_c) * max(1, node.visits) ** float(cfg.pw_alpha)))
+    return len(node.children) < allowed
+
+
+def _select(
+    node: Node,
+    engine: "gameEngine",
+    c: float,
+    rng: Optional[random.Random] = None,
+    cfg: LeafConfig = DEFAULT_LEAF,
+    value_net: Optional["ValueNet"] = None,
+) -> Node:
     """Descend the tree via UCB1, applying actions to `engine` as we go.
 
-    Stops at a node that is either terminal in `engine` or has untried
-    actions. Mutates `engine` along the path. Caller passes a clone.
+    Stops at a node that is either terminal in `engine`, has untried actions
+    (and, with progressive widening, is allowed to add a child), or has no
+    children. Mutates `engine` along the path. Caller passes a clone.
     """
-    while not engine.is_terminal() and not node.untried_actions and node.children:
+    while not engine.is_terminal() and node.children and (
+        not node.untried_actions or not _may_widen(node, cfg)
+    ):
+        if cfg.prior and node.untried_actions and not node.widened:
+            _order_by_prior(node, engine, value_net, cfg, rng)
         best_child = max(node.children, key=lambda chld: _ucb1(chld, node.visits, c))
         engine.step(best_child.action_in)
         node = best_child
+    if cfg.prior and node.untried_actions and not node.widened and not engine.is_terminal():
+        _order_by_prior(node, engine, value_net, cfg, rng)
     return node
+
+
+def _prior_transform(v: float, cfg: LeafConfig) -> float:
+    return float(cfg.leaf_scale) * v if cfg.logit_temp is None else float(cfg.leaf_scale) * v
+
+
+def _order_by_prior(
+    node: Node,
+    engine: "gameEngine",
+    value_net: Optional["ValueNet"],
+    cfg: LeafConfig,
+    rng: Optional[random.Random],
+) -> None:
+    """Sort ``node.untried_actions`` so the best one-ply actions are popped first.
+
+    Each untried action is applied to a clone, optionally followed by the
+    tactical rollout, and scored by the value net from ``node``'s side to
+    move (terminal results score +-1). Progressive widening then expands the
+    most promising actions first instead of the engine's list order. One
+    batched forward per node, once per search.
+    """
+    node.widened = True
+    actions = list(node.untried_actions)
+    if value_net is None or len(actions) <= 1:
+        if rng is not None:
+            rng.shuffle(actions)
+        node.untried_actions = actions
+        return
+    side = node.side_to_move
+    from battleboats.training.value_net import value_of_observations
+
+    scores = [0.0] * len(actions)
+    pend, toks, globs = [], [], []
+    for i, a in enumerate(actions):
+        sim = engine.clone()
+        sim.step(a)
+        if sim.is_terminal():
+            w = winner_of(sim)
+            scores[i] = 0.0 if w is None else (1.0 if w == side else -1.0)
+            if cfg.turn_discount != 1.0:
+                scores[i] *= float(cfg.turn_discount) ** max(0, turn_of(sim) - node.engine_turn)
+            scores[i] = scores[i] / max(1e-6, float(cfg.leaf_scale)) if cfg.leaf_scale else scores[i]
+            continue
+        t, g = observation_of(sim, side)
+        pend.append(i)
+        toks.append(t)
+        globs.append(g)
+    if pend:
+        vals = value_of_observations(value_net, toks, globs)
+        for i, v in zip(pend, vals):
+            scores[i] = float(v)
+    jitter = [rng.random() if rng is not None else 0.0 for _ in actions]
+    order = sorted(range(len(actions)), key=lambda i: (scores[i], jitter[i]))
+    node.untried_actions = [actions[i] for i in order]  # pop() takes the last = best
 
 
 def _expand(node: Node, engine: "gameEngine", rng: random.Random) -> Node:
@@ -337,6 +518,7 @@ def _expand(node: Node, engine: "gameEngine", rng: random.Random) -> Node:
         action_in=act,
         side_to_move=current_player_of(engine),
         untried_actions=untried_actions,
+        engine_turn=turn_of(engine),
     )
     node.children.append(new_child)
     return new_child
@@ -363,14 +545,54 @@ def _evaluate(
     return _evaluate_batch([engine], [side_at_leaf], value_net, rollout_steps)[0]
 
 
+_ROLLOUT_RNG = random.Random(12345)
+
+
+def scripted_rollout(engine, steps: int, doctrine: str = "BALANCED_ADAPTIVE") -> int:
+    """Play both sides with the fog scripted agent for up to ``steps`` engine steps.
+
+    Unlike the short tactical policy (which never buys and rarely finishes a
+    game), the scripted agent builds, sails and captures, so rollouts often
+    reach a real terminal result. Each side acts on its own fog view.
+    """
+    import battleboats_core
+
+    raw = engine.raw if hasattr(engine, "raw") else None
+    agents = {0: battleboats_core.ScriptedAgent(doctrine), 1: battleboats_core.ScriptedAgent(doctrine)}
+    taken = 0
+    budget = max(0, int(steps))
+    while taken < budget and not engine.is_terminal():
+        pid = current_player_of(engine)
+        if raw is not None:
+            action = agents[pid].act(raw, pid, _ROLLOUT_RNG)
+            engine.step(action)
+        else:
+            from battleboats.agents.scripted_agent import ScriptedAgent
+
+            action = ScriptedAgent().act(engine, pid, _ROLLOUT_RNG)
+            engine.step(action)
+        taken += 1
+    return taken
+
+
 def _evaluate_batch(
     engines: list,
     sides: list[int],
     value_net: "ValueNet",
     rollout_steps: int,
+    leaf_cfg: LeafConfig = DEFAULT_LEAF,
+    root_turn: Optional[int] = None,
+    stats: Optional[SearchStats] = None,
+    leaf_terminal: Optional[list] = None,
 ) -> list[float]:
-    """Score a batch of leaves with at most one value-net forward."""
-    from battleboats.training.value_net import value_of_observations
+    """Score a batch of leaves with at most one value-net forward.
+
+    Terminal positions (at the leaf or after the rollout) score +-1 / 0.
+    Other leaves score the value net, transformed by ``leaf_cfg``.
+    """
+    from battleboats.training.value_net import logits_of_observations, value_of_observations
+
+    use_logit = leaf_cfg.logit_temp is not None
 
     if len(engines) != len(sides):
         raise ValueError("engines and sides must have the same length")
@@ -379,24 +601,47 @@ def _evaluate_batch(
     tokens_list = []
     globals_list = []
     budget = max(0, int(rollout_steps))
+    discounts = [1.0] * len(engines)
     for i, (engine, side) in enumerate(zip(engines, sides)):
+        if stats is not None:
+            stats.simulations += 1
+        was_terminal = bool(leaf_terminal[i]) if leaf_terminal is not None else engine.is_terminal()
         if budget and not engine.is_terminal():
-            apply_tactical_rollout(engine, budget)
+            if leaf_cfg.rollout_policy == "scripted":
+                scripted_rollout(engine, budget, leaf_cfg.rollout_doctrine)
+            else:
+                apply_tactical_rollout(engine, budget)
+        if leaf_cfg.turn_discount != 1.0 and root_turn is not None:
+            discounts[i] = float(leaf_cfg.turn_discount) ** max(0, turn_of(engine) - int(root_turn))
         if engine.is_terminal():
+            if stats is not None:
+                if was_terminal:
+                    stats.terminal_leaves += 1
+                else:
+                    stats.terminal_after_rollout += 1
             winner = winner_of(engine)
             if winner is None:
                 values[i] = 0.0
             else:
                 values[i] = 1.0 if winner == side else -1.0
+            values[i] *= discounts[i]
             continue
+        if stats is not None:
+            stats.net_leaves += 1
         tokens, globs = observation_of(engine, side)
         pending_idx.append(i)
         tokens_list.append(tokens)
         globals_list.append(globs)
     if pending_idx:
-        scored = value_of_observations(value_net, tokens_list, globals_list)
+        if use_logit:
+            import math
+
+            temp = float(leaf_cfg.logit_temp)
+            scored = [math.tanh(z / temp) for z in logits_of_observations(value_net, tokens_list, globals_list)]
+        else:
+            scored = value_of_observations(value_net, tokens_list, globals_list)
         for i, value in zip(pending_idx, scored):
-            values[i] = float(value)
+            values[i] = float(leaf_cfg.leaf_scale) * float(value) * discounts[i]
     return values
 
 
