@@ -226,3 +226,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- Battleboats local files ----
+# LibreOffice lock files
+.~lock.*#
+# Local Rust extension build copied for tests
+.rustlib/
+# Local secrets (OpenRouter key)
+.env
+# Scratch notes
+NOTES_*.md
