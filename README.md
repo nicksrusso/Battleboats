@@ -80,9 +80,9 @@ poetry run pip install torch==2.10.0 \
 
 If `torch.cuda.is_available()` stays false on gfx1101, export `HSA_OVERRIDE_GFX_VERSION=11.0.0` before training. A CPU-only wheel is fine for tests and smoke runs; pass `--device cpu` or set `device: cpu` in the smoke configs.
 
-## Rust core (optional)
+## Rust core (default)
 
-The engine is being ported to Rust (`crates/battleboats-core`) and exposed as the `battleboats_core` extension via PyO3 and maturin. Python (`battleboats/core/gameEngine.py`) stays the reference. `poetry install` without the extra does not need a Rust toolchain, and `pytest` skips `tests/test_rust_parity.py` when the extension is absent. The extension is CPU-only game logic. It does not link PyTorch, so the ROCm or CPU torch wheel above is unchanged.
+The engine is ported to Rust (`crates/battleboats-core`) and exposed as the `battleboats_core` extension via PyO3 and maturin. Rust is the default engine wherever `backend="auto"` is used and the extension is built. Python (`battleboats/core/gameEngine.py`) stays the reference and the parity oracle in tests. `poetry install` without the extra does not need a Rust toolchain, and `pytest` skips `tests/test_rust_parity.py` when the extension is absent. The extension is CPU-only game logic. It does not link PyTorch, so the ROCm or CPU torch wheel above is unchanged.
 
 Toolchain: stable Rust 1.85 or newer (`rustup`, see `rust-toolchain.toml`) and Python development headers (`python3-dev` on Debian/Ubuntu) so PyO3 can link. `cargo test -p battleboats-core` does not need those headers.
 
@@ -90,20 +90,24 @@ Toolchain: stable Rust 1.85 or newer (`rustup`, see `rust-toolchain.toml`) and P
 poetry install -E rust
 poetry run maturin develop --release -m crates/battleboats-py/Cargo.toml
 poetry run python -c "import battleboats_core"
-poetry run pytest tests/test_rust_parity.py tests/golden/ -q
+poetry run pytest tests/test_engine_rust_parity.py tests/golden/ -q
 cargo test -p battleboats-core
 ```
 
 When the extension is built, `tests/golden/` runs the same rules and replays against Rust. Rust combat uses a seeded ChaCha generator. Replay fixtures inject the recorded `combat_outcomes`, so state hashes match without a NumPy PCG64 port. Python still rolls with `numpy.random.default_rng`.
 
-Rust is the production hot path for harvest and scripted self-play when the extension imports (`--backend auto`, the default). `--backend python` forces the reference engine. The interactive play UI and PPO gradient rollouts still step the Python engine. New rules should land in both so the golden suite stays meaningful. Observation tokens and scripted agent actions are checked against Python on the golden fixtures.
+Rust is the production hot path for harvest and scripted self-play when the extension imports (`--backend auto`, the default). `--backend python` forces the reference engine. The interactive play UI (`--backend auto|python|rust`), the full-game env and the doctrine-BC harvest/DAgger/eval scripts step the Rust engine through `battleboats/rust_engine.py` (`RustEngine`, a `gameEngine`-shaped facade). Combat RNG differs between backends, so seeded games diverge from the reference at the first random combat roll, and harvested shards are replayed on the backend that produced them. Skill and sandbox envs stay on the Python engine because they edit engine internals. PPO gradient rollouts still step the Python engine. New rules should land in both so the golden suite stays meaningful. Observation tokens and scripted agent actions are checked against Python on the golden fixtures.
 
 `runs/` and `**.json` are gitignored. Maps used by training and by the engine tests are generated at runtime. `pytest` writes `battleboats/core/config/map.json` only when that file is missing, so a local map is left in place.
 
 ```bash
+just ci        # same checks as GitHub Actions: cargo test, import smoke, fast pytest -n 4
+just ci-full   # just ci + slow benchmarks + the suite with the extension hidden (pure Python)
 poetry run pytest
-poetry run pytest -o addopts= -m slow   # god-mode MCTS benchmark
+poetry run pytest -o addopts= -m slow   # slow benchmarks, if any are marked
 ```
+
+CI is one job that builds the Rust extension and runs the fast suite once. `just` recipes accept `PY=/path/to/venv/bin/python` when `poetry run` would create an empty env in a fresh worktree. Experiments go through `scripts/experiment.py`; see `docs/experiments.md`.
 
 # Play against an agent
 
@@ -111,6 +115,8 @@ Local page, one game at a time. Pick a side and an opponent: random, the tactica
 
 ```bash
 poetry run python scripts/play_vs_agent.py --checkpoint-dir runs --port 8765
+# or: just ui
+# reference engine instead of Rust: add --backend python
 ```
 
 Open the printed URL (`http://127.0.0.1:8765` by default). Fog of war applies to the human. The tactical and scripted agents are fog-limited too. A checkpoint uses the same masked policy as training. `--device auto` picks the ROCm GPU when the wheel can see it.
