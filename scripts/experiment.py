@@ -53,6 +53,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from battleboats import tracking  # noqa: E402
 from battleboats.training import manifest  # noqa: E402
 
 STANDARD_EVAL_SEED = 900_000
@@ -173,6 +174,29 @@ def standard_eval(ev: Dict[str, Any], run_dir: Path, env: Dict[str, str]) -> Dic
     return result
 
 
+def _read_json(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+
+def collect_outputs(run_dir: Path) -> Dict[str, Any]:
+    """Summaries written anywhere under the run dir (summary.json, metrics.json,
+    run.json manifests of steps), keyed by their path relative to the run dir."""
+    out: Dict[str, Any] = {}
+    for pat in ("summary.json", "metrics.json", "run.json"):
+        for f in sorted(run_dir.rglob(pat)):
+            rel = f.relative_to(run_dir)
+            if rel.as_posix() == "run.json" or "wandb" in rel.parts:
+                continue
+            data = _read_json(f)
+            if isinstance(data, dict):
+                data = {k: v for k, v in data.items() if k not in ("curve", "games")}
+                out[rel.parent.as_posix() + "/" + f.stem if rel.parent.as_posix() != "." else f.stem] = data
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("config", nargs="?", type=Path)
@@ -181,6 +205,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--eval-only", action="store_true", help="standard eval of an existing checkpoint")
     ap.add_argument("--clone", help="with --eval-only: DOCTRINE=checkpoint or DOCTRINE=scripted")
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--no-wandb", action="store_true",
+                    help="do not log this run to Weights & Biases (or set WANDB_MODE=disabled)")
+    ap.add_argument("--wandb-project", default=tracking.PROJECT)
     args = ap.parse_args(argv)
 
     if args.eval_only:
@@ -232,7 +259,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest.write_manifest(run_dir, data)
     print(f"run dir: {run_dir}", flush=True)
 
+    stamp = run_dir.name
+    git = (data.get("git") or {})
+    tracker = tracking.start_experiment(
+        name=f"{name} {stamp}",
+        group=name,
+        config={
+            "experiment": resolved,
+            "experiment_config_path": str(cfg_path) if cfg_path else None,
+            "git": git,
+            "run_dir": str(run_dir),
+            "hardware": data.get("hardware"),
+            "seeds": data.get("seeds"),
+        },
+        tags=[name, "experiment"] + (["dirty"] if git.get("dirty") else []),
+        run_dir=run_dir,
+        no_wandb=args.no_wandb,
+        project=args.wandb_project,
+    )
+
     env = dict(os.environ)
+    env.update(tracker.child_env(run_dir))
     env["PYTHONPATH"] = os.pathsep.join(
         [p for p in (env.get("PYTHONPATH"), str(_ROOT)) if p]
     )
@@ -253,6 +300,8 @@ def main(argv: Optional[List[str]] = None) -> int:
              "wall_sec": round(time.time() - ts, 1)}
         )
         manifest.write_manifest(run_dir, data)
+        tracker.flush_children()
+        tracker.log({f"steps/{sname}/exit_code": rc, f"steps/{sname}/wall_sec": round(time.time() - ts, 1)})
         if rc != 0:
             status = "failed"
             break
@@ -280,6 +329,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         extra={"final_metrics": final_metrics, "wall_sec": round(time.time() - t0, 1)},
     )
     data = manifest.load_manifest(run_dir) or {}
+    if tracker.enabled:
+        tracker.flush_children()
+        outputs = collect_outputs(run_dir)
+        tracker.summary({"status": status, "wall_sec": data.get("wall_sec"),
+                         "final_metrics": data.get("final_metrics") or {},
+                         "outputs": outputs})
+        # Also as a history row so the final numbers are visible even if a summary write is lost.
+        tracker.log({"final": {"final_metrics": data.get("final_metrics") or {}, "outputs": outputs}})
+        tracker.save_files([run_dir / "run.json", run_dir / "config.yaml"], base_path=run_dir)
+        tracker.finish(exit_code=0 if status == "completed" else 1)
+        if tracker.url:
+            data["wandb_url"] = tracker.url
+            manifest.write_manifest(run_dir, data)
     print(json.dumps({"status": status, "run_dir": str(run_dir),
                       "final_metrics": data.get("final_metrics")}, indent=2), flush=True)
     return 0 if status == "completed" else 1

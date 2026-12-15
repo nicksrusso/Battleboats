@@ -34,6 +34,7 @@ from battleboats.envs.observation import GLOBALS_DIM, TOKEN_DIM
 from battleboats.training.checkpoints import model_config_of, save_checkpoint
 from battleboats.training.device import resolve_device
 from battleboats.training.manifest import ManifestSession, canonical_run_dir
+from battleboats import tracking
 from battleboats.training.policy import (
     VERB_NAMES,
     VERB_TO_IDX,
@@ -531,6 +532,7 @@ def main() -> None:
         config=vars(args),
     ).start()
 
+    wb = tracking.get_tracker(prefix="bc")
     curve: List[Dict[str, Any]] = []
     best_joint = -1.0
     best_path: Optional[Path] = None
@@ -569,6 +571,8 @@ def main() -> None:
             "epoch_sec": time.time() - epoch_t0,
         }
         curve.append(rec)
+        wb.log({"epoch": epoch, "train": train_metrics, "val": val_metrics,
+                "epoch_sec": rec["epoch_sec"]}, step=epoch)
         vj = (val_metrics.get("agreement") or {}).get("joint")
         print(
             f"epoch {epoch}/{args.epochs}  "
@@ -673,6 +677,7 @@ def main() -> None:
     (args.save_dir / "metrics.json").write_text(
         json.dumps(summary, indent=2, default=str)
     )
+    wb.summary({k: v for k, v in summary.items() if k != "curve"})
     print(
         json.dumps(
             {k: v for k, v in summary.items() if k != "curve"}, indent=2, default=str
