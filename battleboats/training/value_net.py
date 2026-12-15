@@ -82,6 +82,12 @@ class ValueNet(TransformerValueModel):
         aux = torch.tanh(self.aux_head(ctx)).squeeze(-1) if self.aux_head is not None else None
         return v, aux
 
+    def logits(
+        self, tokens: torch.Tensor, pad_mask: torch.Tensor, globals: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Pre-tanh value logit (the main head before its tanh)."""
+        return self.value_head(self.encode(tokens, pad_mask, globals)).squeeze(-1)
+
     def forward(self, tokens: torch.Tensor, pad_mask: torch.Tensor, globals: Optional[torch.Tensor] = None):
         return self.forward_all(tokens, pad_mask, globals)[0]
 
@@ -145,6 +151,24 @@ def value_of_observations(model: ValueNet, entity_tokens_list, globals_list) -> 
 
 
 @torch.no_grad()
+@torch.no_grad()
+def logits_of_observations(model: ValueNet, entity_tokens_list, globals_list) -> list:
+    """Batched pre-tanh logits, same inputs as ``value_of_observations``."""
+    if not entity_tokens_list:
+        return []
+    device = next(model.parameters()).device
+    arrays = [torch.as_tensor(t, dtype=torch.float32, device=device) for t in entity_tokens_list]
+    max_n = max(1, max(a.shape[0] for a in arrays))
+    B = len(arrays)
+    tokens = torch.zeros(B, max_n, arrays[0].shape[1], dtype=torch.float32, device=device)
+    mask = torch.zeros(B, max_n, dtype=torch.bool, device=device)
+    for i, a in enumerate(arrays):
+        tokens[i, : a.shape[0]] = a
+        mask[i, : a.shape[0]] = True
+    g = torch.stack([torch.as_tensor(x, dtype=torch.float32, device=device) for x in globals_list], dim=0)
+    return model.logits(tokens, mask, g).detach().cpu().tolist()
+
+
 def value_of_observation(model: ValueNet, entity_tokens, globals_vec) -> float:
     """Single-position V(s) for a ``build_observation`` output (MCTS leaf)."""
     return float(value_of_observations(model, [entity_tokens], [globals_vec])[0])
