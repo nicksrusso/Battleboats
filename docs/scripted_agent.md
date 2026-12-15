@@ -9,7 +9,6 @@ poetry run python scripts/play.py --map 32x16 --opponent scripted_agent --seed 0
 PYTHONPATH=. python scripts/eval_scripted_agent.py --maps 32x16 48x24 --games 100 --workers 12 \
     --output runs/eval_scripted_agent/summary.json
 PYTHONPATH=. python scripts/harvest_tactical.py --labeler scripted_agent ...   # same flags as before
-poetry run python scripts/eval_agent.py --checkpoint ... --opponent scripted_agent
 ```
 
 `battleboats/agents/registry.py` maps `scripted_agent`, `tactical`, and

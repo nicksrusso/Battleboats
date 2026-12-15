@@ -185,6 +185,66 @@ def _play_game(
     }
 
 
+
+class _Limits:
+    """Episode caps for the harvest schedule (was read from a self-play config)."""
+
+    def __init__(self, max_turns: int, max_steps: int, ref_home_distance: int) -> None:
+        self.max_turns = max_turns
+        self.max_steps = max_steps
+        self.ref_home_distance = ref_home_distance
+
+
+def _list_maps(maps_dir: Path) -> List[Path]:
+    maps = sorted(p for p in maps_dir.glob("map_*.json"))
+    if not maps:
+        raise FileNotFoundError(f"no map_*.json in {maps_dir}")
+    return maps
+
+
+def _limits(path: Path, cfg) -> Tuple[int, int, str]:
+    from battleboats.envs.map_pool import episode_limits
+
+    data = json.loads(path.read_text())
+    turns, steps = episode_limits(
+        data,
+        max_turns=cfg.max_turns,
+        max_steps=cfg.max_steps,
+        ref_home_distance=cfg.ref_home_distance,
+    )
+    return turns, steps, f"{int(data['width'])}x{int(data['height'])}"
+
+
+def _schedule(maps: List[Path], cfg, n_games: int, seed: int) -> List[Dict[str, Any]]:
+    """Alternate seats, cycle maps, keep size balance as even as possible."""
+    from collections import defaultdict
+
+    by_size: Dict[str, List[Path]] = defaultdict(list)
+    meta = {}
+    for path in maps:
+        turns, steps, size = _limits(path, cfg)
+        by_size[size].append(path)
+        meta[path] = (turns, steps, size)
+    sizes = sorted(by_size)
+    jobs = []
+    for i in range(n_games):
+        size = sizes[i % len(sizes)]
+        pool = by_size[size]
+        path = pool[(i // len(sizes)) % len(pool)]
+        turns, steps, size = meta[path]
+        jobs.append(
+            {
+                "i": i,
+                "path": path,
+                "max_turns": turns,
+                "max_steps": steps,
+                "size": size,
+                "seed": seed + i,
+                "seat": (i // max(1, len(sizes))) % 2,
+            }
+        )
+    return jobs
+
 def _schedule_jobs(
     maps,
     cfg,
@@ -198,7 +258,7 @@ def _schedule_jobs(
     # Re-importing is fine; the caller already has maps/cfg. Build one
     # combined schedule: self-play, then vs-policy, then vs-random, each
     # with its own seed offset so they don't share openings.
-    from scripts.eval_tactical import _schedule as make_sched
+    make_sched = _schedule
 
     jobs: List[Dict[str, Any]] = []
     for kind, n, offset in (
@@ -301,7 +361,9 @@ def main() -> None:
     parser.add_argument("--vs-policy", type=int, default=400)
     parser.add_argument("--vs-random", type=int, default=200)
     parser.add_argument("--maps-dir", type=Path, default=None)
-    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--max-turns", type=int, default=80)
+    parser.add_argument("--max-steps", type=int, default=3000)
+    parser.add_argument("--ref-home-distance", type=int, default=14)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument(
         "--output-dir",
@@ -322,17 +384,13 @@ def main() -> None:
     args.labeler = normalize_agent_kind(args.labeler)
 
     from battleboats.training.checkpoints import NO_CHECKPOINT_MSG, no_archived
-    from battleboats.training.selfplay import load_selfplay_config
-    from scripts.eval_tactical import _list_maps
 
     if args.maps_dir is None:
         raise SystemExit(no_archived("maps-dir"))
-    if args.config is None:
-        raise SystemExit(no_archived("config"))
     if args.vs_policy > 0 and args.checkpoint is None:
         raise SystemExit(NO_CHECKPOINT_MSG)
 
-    cfg = load_selfplay_config(args.config)
+    cfg = _Limits(args.max_turns, args.max_steps, args.ref_home_distance)
     maps = _list_maps(args.maps_dir)
     jobs = _schedule_jobs(
         maps,
@@ -449,7 +507,7 @@ def main() -> None:
     manifest = {
         "commit": "c1b9124d72d0c724bbf7e2eb607af2c5bebc690e",
         "maps_dir": str(args.maps_dir),
-        "config": str(args.config),
+        "limits": {"max_turns": args.max_turns, "max_steps": args.max_steps, "ref_home_distance": args.ref_home_distance},
         "checkpoint": str(args.checkpoint) if args.vs_policy else None,
         "seed": args.seed,
         "gamma": args.gamma,

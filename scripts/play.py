@@ -119,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="cpu, cuda, cuda:N, or auto.",
     )
     parser.add_argument(
+        "--backend",
+        choices=("auto", "python", "rust"),
+        default="auto",
+        help="Engine for the interactive board. auto (default) uses the Rust core "
+        "when battleboats_core is built, else the Python reference engine.",
+    )
+    parser.add_argument(
         "--list-maps",
         action="store_true",
         help="List available map presets and discovered pool files, then exit.",
@@ -135,6 +142,9 @@ def main() -> None:
             print(f"{opt['value']:24s} {opt['label']}")
         return
 
+    from battleboats.backend_select import resolve_backend
+
+    backend = resolve_backend(args.backend)
     opponent = args.opponent
     if opponent is None:
         if args.checkpoint is not None:
@@ -152,6 +162,7 @@ def main() -> None:
         map_dir=map_dir,
         checkpoint=args.checkpoint,
         device=args.device,
+        backend=args.backend,
         llm_model=args.model,
         llm_reasoning=args.reasoning,
         llm_timeout=args.timeout,
@@ -172,6 +183,7 @@ def main() -> None:
         args.device,
         initial_session=session,
         auto_play=True,
+        backend=backend,
     )
 
 
