@@ -22,7 +22,8 @@ def doctrine_bc(tmp_path_factory):
     src = root / "value_harvest"
     rc = harvest_value_main(
         ["--map", "16x8", "--self-play", "3", "--workers", "1", "--log-every", "3", "--seed", "3",
-         "--output-dir", str(src), "--backend", "python"]
+         "--output-dir", str(src), "--backend", "python",
+         "--vs-scripted", "0"]
     )
     assert rc == 0
     out = root / "bc"

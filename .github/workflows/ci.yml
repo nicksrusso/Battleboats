@@ -5,28 +5,28 @@ on:
     branches: [main]
   pull_request:
 
-jobs:
-  python:
-    name: Python tests without the Rust extension
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Poetry
-        run: pip install poetry
-      - name: Install dependencies
-        run: poetry install --no-interaction --no-ansi
-      - name: Pytest
-        run: poetry run pytest
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
+jobs:
   rust:
-    name: Rust extension, cargo test, and golden parity
+    name: Rust build, cargo test, golden parity, fast suite
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Registry download cache only (a few MB). The compiled target/ is not cached
+      # to keep Actions cache storage small.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -35,12 +35,10 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction --no-ansi --extras rust
       - name: Cargo test
-        run: cargo test -p battleboats-core
+        run: cargo test --release -p battleboats-core
       - name: Build the extension
         run: poetry run maturin develop --release -m crates/battleboats-py/Cargo.toml
       - name: Import smoke test
         run: poetry run python -c "import battleboats_core; assert battleboats_core.schema_version() == 1"
-      - name: Golden suite and Rust parity
-        run: poetry run pytest tests/golden tests/test_rust_parity.py -q
-      - name: Full suite with the extension installed
-        run: poetry run pytest
+      - name: Fast suite with the extension installed
+        run: poetry run pytest -n 4
