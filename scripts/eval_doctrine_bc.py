@@ -41,7 +41,7 @@ if str(_ROOT) not in sys.path:
 from battleboats.agents.registry import make_agent  # noqa: E402
 from battleboats.agents.scripted_agent import DOCTRINE_NAMES, engine_accepts  # noqa: E402
 from battleboats.core.actions import BuildShipAction, CapturePortAction, EndTurnAction  # noqa: E402
-from battleboats.core.gameEngine import gameEngine  # noqa: E402
+from battleboats.backend_select import make_engine  # noqa: E402
 from battleboats.ui.maps import resolve_map  # noqa: E402
 
 MAX_ACTIONS_PER_TURN = 400
@@ -88,7 +88,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
             max_turns = int(rm.recommended_max_turns)
             max_steps = 8000 * max_turns // 80
-            engine = gameEngine(str(rm.path))
+            engine = make_engine(rm.path, "python")
             engine.reset(seed=seed)
         engine._refresh_sightings()
         teacher_side = job["checkpoint"] == "scripted"

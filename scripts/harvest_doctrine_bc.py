@@ -50,7 +50,7 @@ from battleboats.core.actions import (  # noqa: E402
     MerchantLoadAction,
     MerchantUnloadAction,
 )
-from battleboats.core.gameEngine import gameEngine  # noqa: E402
+from battleboats.backend_select import make_engine  # noqa: E402
 from battleboats.envs.action_masks import ActionMasks  # noqa: E402
 from battleboats.envs.observation import build_entity_tokens, build_globals  # noqa: E402
 from battleboats.training.policy import VERB_NAMES  # noqa: E402
@@ -89,7 +89,9 @@ def label_game(job: Dict[str, Any]) -> Dict[str, Any]:
         with tempfile.TemporaryDirectory() as td:
             mp = Path(td) / "map.json"
             mp.write_text(map_text)
-            engine = gameEngine(str(mp))
+            # Replay on the engine that produced the shard: combat RNG differs
+            # between the Python reference (NumPy PCG64) and the Rust core.
+            engine = make_engine(mp, str(meta.get("backend") or "python"))
             engine.reset(seed=int(meta["seed"]))
         engine._refresh_sightings()
         doctrines = {int(k): v for k, v in meta["doctrines"].items()}

@@ -76,7 +76,7 @@ from battleboats.agents.scripted_agent import (  # noqa: E402
     engine_accepts,
 )
 from battleboats.core.actions import BuildShipAction, EndTurnAction  # noqa: E402
-from battleboats.core.gameEngine import gameEngine  # noqa: E402
+from battleboats.backend_select import make_engine  # noqa: E402
 from battleboats.core.shipyard.ship_type import ShipType  # noqa: E402
 from battleboats.envs.action_masks import SHIP_TYPE_TO_IDX, ActionMasks  # noqa: E402
 from battleboats.envs.observation import build_entity_tokens, build_globals  # noqa: E402
@@ -162,7 +162,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
             max_turns = int(rm.recommended_max_turns)
             max_steps = 8000 * max_turns // 80
-            engine = gameEngine(str(rm.path))
+            engine = make_engine(rm.path, "python")
             engine.reset(seed=seed)
         engine._refresh_sightings()
         teacher_only = job["checkpoint"] == "scripted"

@@ -39,7 +39,8 @@ from battleboats.core.actions import (
     MerchantUnloadAction,
     MoveAction,
 )
-from battleboats.core.gameEngine import CASH_PER_MATERIAL, gameEngine
+from battleboats.backend_select import make_engine, resolve_backend
+from battleboats.core.gameEngine import CASH_PER_MATERIAL
 from battleboats.core.shipyard.ship_data import BASE_STATS, PORT, spot_distance
 from battleboats.core.shipyard.ship_type import ShipType
 from battleboats.llm.openrouter import (
@@ -164,6 +165,7 @@ class PlaySession:
         llm_max_tokens: int = DEFAULT_MAX_TOKENS,
         llm_temperature: float = DEFAULT_TEMPERATURE,
         log_dir: Optional[Path] = None,
+        backend: str = "auto",
     ) -> None:
         reject_removed_scripted(opponent)
         opponent = normalize_agent_kind(opponent)
@@ -219,7 +221,8 @@ class PlaySession:
             int(max_turns) if max_turns is not None else resolved.recommended_max_turns
         )
 
-        self.engine = gameEngine(str(self.map_path))
+        self.backend = resolve_backend(backend)
+        self.engine = make_engine(self.map_path, self.backend)
         self.engine.reset(seed=self.seed)
         self.policy = None
         self.checkpoint = None

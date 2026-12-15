@@ -37,7 +37,7 @@ from battleboats.agents.scripted_agent import (  # noqa: E402
     manhattan,
 )
 from battleboats.core.actions import BuildShipAction, EndTurnAction  # noqa: E402
-from battleboats.core.gameEngine import gameEngine  # noqa: E402
+from battleboats.backend_select import make_engine  # noqa: E402
 from battleboats.ui.maps import resolve_map  # noqa: E402
 
 MAX_ACTIONS_PER_TURN = 400
@@ -67,7 +67,7 @@ def play(job):
     with tempfile.TemporaryDirectory() as td:
         rm = resolve_map(job.get("map", "48x24"), seed=seed, map_dir=Path(td))
         max_turns = int(rm.recommended_max_turns)
-        engine = gameEngine(str(rm.path))
+        engine = make_engine(rm.path, "python")
         engine.reset(seed=seed)
     engine._refresh_sightings()
     teacher = clone = None

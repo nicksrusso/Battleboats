@@ -25,3 +25,19 @@ def resolve_backend(name: str) -> str:
     if choice == "auto":
         return "rust" if available() else "python"
     return "rust"
+
+
+def make_engine(map_json_path, backend: str = "auto", kill_curve_k: float = 2.0):
+    """Build a ``gameEngine``-shaped engine on the resolved backend.
+
+    ``auto`` (default) uses the Rust core through
+    :class:`battleboats.rust_engine.RustEngine` when ``battleboats_core`` is
+    installed, and the Python reference engine otherwise.
+    """
+    if resolve_backend(backend) == "rust":
+        from battleboats.rust_engine import RustEngine
+
+        return RustEngine(str(map_json_path), kill_curve_k=kill_curve_k)
+    from battleboats.core.gameEngine import gameEngine
+
+    return gameEngine(str(map_json_path), kill_curve_k=kill_curve_k)
