@@ -24,7 +24,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from battleboats.core.actions import Action
@@ -157,8 +157,16 @@ def _run_search(
     virtual_loss: float = DEFAULT_VIRTUAL_LOSS,
     leaf_cfg: LeafConfig = DEFAULT_LEAF,
     stats: Optional[SearchStats] = None,
+    root: Optional[Node] = None,
+    target_visits: Optional[int] = None,
 ) -> Node:
     """Run UCT for `iterations` and return the populated root node.
+
+    Tree reuse: pass an existing ``root`` (detached, ``parent is None``) whose
+    statistics belong to ``engine``'s position; the new simulations add to it.
+    With ``target_visits``, simulate only until ``root.visits >= target_visits``
+    (at most ``iterations`` simulations), so visits inherited by a reused
+    subtree count toward the budget.
 
     Shared core of `godmode_mcts_action` and `godmode_mcts_search`. Returning
     the root lets callers extract either the best action, the mean root value
@@ -170,18 +178,23 @@ def _run_search(
     leaves, then virtual loss is undone and the real values backpropagate.
     """
     engine = wrap_engine(engine)
-    root = Node(
-        parent=None,
-        action_in=None,
-        side_to_move=player_id,
-        untried_actions=list(engine.enumerate_legal(player_id=player_id)),
-        engine_turn=turn_of(engine),
-    )
+    if root is None:
+        root = Node(
+            parent=None,
+            action_in=None,
+            side_to_move=player_id,
+            untried_actions=list(engine.enumerate_legal(player_id=player_id)),
+            engine_turn=turn_of(engine),
+        )
+    elif root.parent is not None:
+        raise ValueError("reused root must be detached (parent is None)")
     root_turn = turn_of(engine)
     track = stats is not None or leaf_cfg.turn_discount != 1.0
 
     batch_size = max(1, int(leaf_batch))
     remaining = max(0, int(iterations))
+    if target_visits is not None:
+        remaining = min(remaining, max(0, int(target_visits) - int(root.visits)))
     while remaining > 0:
         take = min(batch_size, remaining)
         remaining -= take
@@ -367,6 +380,54 @@ def _debug_print_root(root: Node) -> None:
     for s in stats[:10]:
         print(f"    [mcts root]   visits={s['visits']:4d}  Q={s['q_root_pov']:+.3f}  {s['action']}")
 
+
+
+def rebase_discount(node: Node, factor: float) -> None:
+    """Rescale stored values of a subtree after the discount reference turn moves.
+
+    Leaf values are stored discounted by ``turn_discount ** (leaf_turn - root_turn)``.
+    Moving the root forward by k turns multiplies every stored leaf value by
+    ``turn_discount ** -k``, so every ``total_value`` in the subtree is scaled by
+    ``factor = turn_discount ** (old_root_turn - new_root_turn)``.
+    """
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        n.total_value *= factor
+        stack.extend(n.children)
+
+
+def find_subtree(
+    root: Node,
+    root_engine: "gameEngine",
+    target_engine: "gameEngine",
+    max_nodes: int = 20000,
+) -> Optional[Tuple[Node, int]]:
+    """Find the node under ``root`` whose position equals ``target_engine``.
+
+    ``root_engine`` is the position ``root`` was searched at. Walks the tree,
+    replaying actions on clones, and compares ``state_hash``. Returns
+    ``(node, depth_in_actions)`` or None if the position is not in the tree.
+    Only expanded nodes can match, so a miss just means a fresh search.
+    """
+    target = target_engine.raw.state_hash()
+    if root_engine.raw.state_hash() == target:
+        return root, 0
+    frontier = [(root, root_engine, 0)]
+    seen = 0
+    while frontier:
+        node, eng, depth = frontier.pop()
+        for ch in node.children:
+            seen += 1
+            if seen > max_nodes:
+                return None
+            sim = eng.clone()
+            sim.step(ch.action_in)
+            if sim.raw.state_hash() == target:
+                return ch, depth + 1
+            if ch.children and not sim.is_terminal():
+                frontier.append((ch, sim, depth + 1))
+    return None
 
 def _path_to(node: Node) -> list[Node]:
     path: list[Node] = []
