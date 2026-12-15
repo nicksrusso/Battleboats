@@ -56,7 +56,7 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     try:
         with tempfile.TemporaryDirectory() as td:
             rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
-            engine = make_engine(rm.path, job.get("backend", "auto"))
+            engine = make_engine(rm.path, job.get("backend", "python"))
             engine.reset(seed=seed)
             max_turns = int(rm.recommended_max_turns)
         out["max_turns"] = max_turns
@@ -178,8 +178,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--output", type=Path, default=None)
-    ap.add_argument("--backend", choices=("auto", "python", "rust"), default="auto",
-                    help="Engine backend (auto: Rust core when built).")
+    ap.add_argument("--backend", choices=("auto", "python", "rust"), default="python",
+                    help="Engine backend (default python: these loops run Python agents, and the Rust facade is slower there; rust opts in).")
     args = ap.parse_args(argv)
     args.focal = normalize_agent_kind(args.focal)
     args.opponents = [normalize_agent_kind(o) for o in args.opponents]

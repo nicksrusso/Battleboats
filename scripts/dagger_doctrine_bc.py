@@ -162,7 +162,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
             max_turns = int(rm.recommended_max_turns)
             max_steps = 8000 * max_turns // 80
-            engine = make_engine(rm.path)
+            engine = make_engine(rm.path, "python")
             engine.reset(seed=seed)
         engine._refresh_sightings()
         teacher_only = job["checkpoint"] == "scripted"

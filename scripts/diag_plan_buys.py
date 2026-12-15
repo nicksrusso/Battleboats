@@ -67,7 +67,7 @@ def play(job):
     with tempfile.TemporaryDirectory() as td:
         rm = resolve_map(job.get("map", "48x24"), seed=seed, map_dir=Path(td))
         max_turns = int(rm.recommended_max_turns)
-        engine = make_engine(rm.path)
+        engine = make_engine(rm.path, "python")
         engine.reset(seed=seed)
     engine._refresh_sightings()
     teacher = clone = None
