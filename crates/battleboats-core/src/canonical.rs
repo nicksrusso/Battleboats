@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn reset_json_matches_hand_built_python_document() {
         // Hand-built to the schema in docs/golden_tests.md. Python parity is
-        // checked again in tests/test_rust_parity.py.
+        // checked again in tests/test_engine_rust_parity.py.
         let expected = concat!(
             r#"{"current_player":0,"height":3,"kill_curve_k":2.0,"next_ship_id":0,"players":["#,
             r#"{"cash":250,"home_port":[0,0],"id":0,"port_sightings":[{"fresh":true,"is_home":true,"last_known_owner":1,"position":[3,2],"turn_seen":0}],"ship_sightings":[]},"#,

@@ -1,6 +1,6 @@
 """Run god-mode MCTS vs random agent, with per-step telemetry.
 
-Mirrors the shape of tests/test_godmode_mcts.py::test_mcts_beats_random but
+Mirrors the shape of tests/test_mcts.py::test_mcts_beats_random but
 runs as a plain script (no pytest plumbing), so it can be invoked directly
 and its stdout / log files are clean.
 

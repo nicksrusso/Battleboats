@@ -1,3 +1,6 @@
+"""ui tests. Merged from: test_play_ui."""
+
+# ---- from tests/test_play_ui.py ----
 """HTTP play UI: tactical/scripted-agent/checkpoint games, JSON API, fog of war, and full playouts."""
 
 import json
