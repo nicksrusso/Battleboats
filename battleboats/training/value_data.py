@@ -142,6 +142,8 @@ def _extract_game(args) -> Optional[Dict]:
                 "returns": z["returns"][idx].astype(np.float32),
                 "seat": z["seat"][idx].astype(np.int8),
                 "turn": z["turn"][idx].astype(np.int16),
+                # Game end turn (engine turns); turns_remaining = end_turn - turn.
+                "end_turn": np.full(len(idx), int(game_rec.get("turns", int(z["turn"].max()))), dtype=np.int16),
             }
     except Exception as exc:  # corrupt / partial shard: skip, report
         return {"error": f"{path}: {exc!r}"}
@@ -171,6 +173,7 @@ def build_value_cache(
 
     tok_path = cache_dir / "tokens.f16.tmp"
     lens_all, glob_all, out_all, ret_all, seat_all, turn_all, frac_all, game_all = ([] for _ in range(8))
+    end_all: List = []
     game_recs: List[Dict] = []
     errors: List[str] = []
     n_tok = 0
@@ -211,6 +214,7 @@ def build_value_cache(
             ret_all.append(res["returns"])
             seat_all.append(res["seat"])
             turn_all.append(res["turn"])
+            end_all.append(res["end_turn"])
             frac_all.append(np.clip(res["turn"].astype(np.float32) / turns, 0.0, 1.0))
             game_all.append(np.full(len(res["lens"]), gi, dtype=np.int32))
             if log_every and len(game_recs) % log_every == 0:
@@ -231,6 +235,8 @@ def build_value_cache(
         turn=cat(turn_all, np.int16),
         turn_frac=cat(frac_all, np.float32),
         game=cat(game_all, np.int32),
+        end_turn=cat(end_all, np.int16),
+        turns_remaining=np.maximum(cat(end_all, np.int32) - cat(turn_all, np.int32), 0).astype(np.int16),
     )
     (cache_dir / "games.json").write_text(json.dumps(game_recs))
     split_counts = {s: sum(1 for g in game_recs if g["split"] == s) for s in SPLITS}
@@ -274,6 +280,14 @@ class ValueCache:
         self.turn = r["turn"]
         self.turn_frac = r["turn_frac"]
         self.game = r["game"]
+        # Added for discounted targets; older caches derive them from games.json.
+        if "turns_remaining" in r.files:
+            self.end_turn = r["end_turn"]
+            self.turns_remaining = r["turns_remaining"]
+        else:
+            ends = np.array([int(g["turns"]) for g in self.games], dtype=np.int32)
+            self.end_turn = ends[self.game].astype(np.int16)
+            self.turns_remaining = np.maximum(ends[self.game] - self.turn.astype(np.int32), 0).astype(np.int16)
         n_tok = int(self.row_splits[-1])
         self.tokens = (
             np.memmap(self.dir / "tokens.f16", dtype=np.float16, mode="r", shape=(n_tok, TOKEN_DIM))

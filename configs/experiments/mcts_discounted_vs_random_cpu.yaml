@@ -1,0 +1,20 @@
+# God-mode MCTS with the discounted value net v0.6.0 as leaf, vs random.
+# Leaf = discounted net value * 0.97^(turn_at_leaf - root_turn); terminal = +-1 * 0.97^depth.
+name: mcts_discounted_vs_random_cpu
+description: god-mode MCTS, discounted value net leaf (gamma 0.97 backup), 200 iterations, leaf_batch 32, rollout 0, vs random, 4 games, device cpu
+seeds:
+  eval: 900000
+steps:
+  - name: eval
+    cmd: [python, scripts/eval_mcts.py,
+          --matchups, "mcts:godmode,random,4",
+          --seed, "900000",
+          --workers, "1",
+          --checkpoint, /home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --device, cpu,
+          --a-param, iterations=200,
+          --a-param, leaf_batch=32,
+          --a-param, rollout_steps=0,
+          --a-param, turn_discount=0.97,
+          --output-dir, "{run_dir}/eval"]
+metrics_file: "{run_dir}/eval/summary.json"
