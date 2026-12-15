@@ -1,0 +1,20 @@
+# Example: train a plan-head BC clone, then run the standard eval on its best checkpoint.
+name: example_bc_train_eval
+description: template; copy and edit paths before running
+seeds:
+  train: 0
+  eval: 900000
+steps:
+  - name: train
+    cmd: [python, scripts/train_tactical_bc.py,
+          --harvest, runs/bc_doctrines_v0.6.0/plan/agg_iter2,
+          --compact, --plan-head, --row-mix, natural,
+          --seed, "{seeds.train}",
+          --save-dir, "{run_dir}/train"]
+final_checkpoint: "{run_dir}/train/best.pt"
+eval:
+  enabled: true
+  kind: doctrine_bc
+  clone: ECONOMIC_BOOM={run_dir}/train/best.pt
+  games: 100
+  seed: 900000

@@ -1,0 +1,13 @@
+# Standard eval of the current best ECONOMIC_BOOM clone (plan-head iter2).
+name: standard_eval_eb_plan_iter2
+description: plan-head iter2 vs teacher, other doctrines and random; seed 900000, 100 games per bucket
+seeds:
+  eval: 900000
+eval:
+  enabled: true
+  kind: doctrine_bc
+  clone: ECONOMIC_BOOM=runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt
+  games: 100
+  seed: 900000
+  map: 48x24
+  workers: 8

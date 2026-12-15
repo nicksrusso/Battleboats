@@ -603,3 +603,76 @@ def test_latest_pt_parent_does_not_cross_link(tmp_path: Path) -> None:
     labels = {(x.split(":")[-1], y.split(":")[-1]) for x, y in lineage_edges(rows)}
     assert ("selfplay_from_v006", "v0.1.0") in labels
     assert ("sandboxes_v002", "v0.1.0") not in labels
+
+# ---- experiment runner ----
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts import experiment as ex
+
+
+def _cfg(tmp_path: Path, body: dict) -> Path:
+    p = tmp_path / "exp.yaml"
+    p.write_text(yaml.safe_dump(body))
+    return p
+
+
+def test_placeholders_expand_nested(tmp_path):
+    ctx = {"run_dir": "/r", "seeds": {"train": 3}}
+    assert ex.expand(["--seed", "{seeds.train}", "{run_dir}/x"], ctx) == ["--seed", "3", "/r/x"]
+    with pytest.raises(KeyError):
+        ex.expand("{nope}", ctx)
+
+
+def test_config_requires_name(tmp_path):
+    with pytest.raises(SystemExit):
+        ex.load_config(_cfg(tmp_path, {"steps": []}))
+
+
+def test_dry_run_creates_nothing(tmp_path, capsys):
+    cfg = _cfg(tmp_path, {"name": "dry", "seeds": {"a": 1}})
+    assert ex.main([str(cfg), "--runs-root", str(tmp_path / "runs"), "--dry-run"]) == 0
+    assert not (tmp_path / "runs").exists()
+    assert '"name": "dry"' in capsys.readouterr().out
+
+
+def test_run_writes_manifest_and_config_copy(tmp_path):
+    cfg = _cfg(tmp_path, {
+        "name": "smoke",
+        "seeds": {"train": 7},
+        "steps": [{"name": "hello", "cmd": ["python", "-c", "print('{seeds.train}')"]}],
+    })
+    runs = tmp_path / "runs"
+    assert ex.main([str(cfg), "--runs-root", str(runs)]) == 0
+    run_dirs = list((runs / "smoke").iterdir())
+    assert len(run_dirs) == 1
+    rd = run_dirs[0]
+    assert (rd / "config.yaml").is_file()
+    m = json.loads((rd / "run.json").read_text())
+    assert m["status"] == "completed"
+    assert m["started_at"] and m["ended_at"]
+    assert set(m["git"]) == {"commit", "dirty"}
+    assert m["seeds"] == {"train": 7}
+    assert "cpu_count" in m["hardware"]
+    assert m["steps"][0]["exit_code"] == 0
+    assert (rd / "steps" / "1_hello.log").read_text().strip().endswith("7")
+
+
+def test_failed_step_marks_run_failed(tmp_path):
+    cfg = _cfg(tmp_path, {
+        "name": "bad",
+        "steps": [
+            {"name": "boom", "cmd": ["python", "-c", "raise SystemExit(3)"]},
+            {"name": "never", "cmd": ["python", "-c", "print(1)"]},
+        ],
+    })
+    runs = tmp_path / "runs"
+    assert ex.main([str(cfg), "--runs-root", str(runs)]) == 1
+    rd = next((runs / "bad").iterdir())
+    m = json.loads((rd / "run.json").read_text())
+    assert m["status"] == "failed"
+    assert [s["name"] for s in m["steps"]] == ["boom"]
