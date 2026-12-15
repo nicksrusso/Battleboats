@@ -71,7 +71,7 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     harvest_fh = open(harvest_path, "w") if harvest_path else None
     per_seat: Dict[int, Dict[str, Any]] = {
         s: {"decisions": 0, "seconds": 0.0, "sims": 0, "terminal_leaves": 0, "terminal_after_rollout": 0,
-            "net_leaves": 0, "decisions_with_terminal_in_tree": 0}
+            "net_leaves": 0, "decisions_with_terminal_in_tree": 0, "reused": 0, "inherited_visits": 0}
         for s in (0, 1)
     }
     per_turn = {0: 0, 1: 0}
@@ -96,6 +96,8 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
             st["terminal_leaves"] += dec.stats.terminal_leaves
             st["terminal_after_rollout"] += dec.stats.terminal_after_rollout
             st["net_leaves"] += dec.stats.net_leaves
+            st["reused"] += int(getattr(dec, "reused", False))
+            st["inherited_visits"] += int(getattr(dec, "inherited_visits", 0))
             if dec.stats.terminal_leaves:
                 st["decisions_with_terminal_in_tree"] += 1
             if harvest_fh is not None and pid == a_seat:

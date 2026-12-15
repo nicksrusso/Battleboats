@@ -42,6 +42,9 @@ class MctsParams:
     pw_min: int = 2
     prior: bool = False
     rollout_policy: str = "tactical"
+    # Tree reuse (god-mode only): keep the subtree matching the current position
+    # from the previous search and simulate only until the root has `iterations` visits.
+    reuse_tree: bool = False
 
     def leaf(self) -> LeafConfig:
         return LeafConfig(
@@ -66,6 +69,8 @@ class Decision:
     visits: List[Dict[str, Any]] = field(default_factory=list)  # [{"action": [...], "visits": n, "q": x}]
     stats: SearchStats = field(default_factory=SearchStats)
     seconds: float = 0.0
+    reused: bool = False  # tree reuse: previous subtree was found and kept
+    inherited_visits: int = 0  # visits the reused root already had
 
 
 class MctsAgent:
@@ -76,12 +81,35 @@ class MctsAgent:
     def __init__(self, params: MctsParams) -> None:
         self.params = params
         self.net = load_mcts_value_net(params.checkpoint, params.device)
+        self._tree: Optional[Any] = None  # (root Node, engine clone at that root)
+        self.reuse_hits = 0
+        self.reuse_misses = 0
 
     def search(self, engine, pid: int, rng: random.Random) -> Decision:
         from battleboats.agents import godmode_mcts as gm
 
         stats = SearchStats()
         t0 = time.perf_counter()
+        reuse = bool(self.params.reuse_tree)
+        root = None
+        inherited = 0
+        was_reused = False
+        if reuse and self._tree is not None:
+            prev_root, prev_engine = self._tree
+            hit = gm.find_subtree(prev_root, prev_engine, engine)
+            if hit is not None:
+                node, _depth = hit
+                node.parent = None
+                gamma = float(self.params.turn_discount)
+                k = int(engine.turn) - int(prev_engine.turn)
+                if gamma != 1.0 and k != 0:
+                    gm.rebase_discount(node, gamma ** (-k))
+                root = node
+                was_reused = True
+                inherited = int(node.visits)
+                self.reuse_hits += 1
+            else:
+                self.reuse_misses += 1
         root = gm._run_search(
             engine,
             pid,
@@ -93,7 +121,11 @@ class MctsAgent:
             rollout_steps=int(self.params.rollout_steps),
             leaf_cfg=self.params.leaf(),
             stats=stats,
+            root=root,
+            target_visits=int(self.params.iterations) if reuse else None,
         )
+        if reuse:
+            self._tree = (root, engine.clone())
         best = gm._best_child_by_visits(root, rng)
         rows = []
         for ch in root.children:
@@ -111,6 +143,8 @@ class MctsAgent:
             visits=rows,
             stats=stats,
             seconds=time.perf_counter() - t0,
+            reused=was_reused,
+            inherited_visits=inherited,
         )
 
     def act(self, engine, pid: int, rng: random.Random) -> list:
