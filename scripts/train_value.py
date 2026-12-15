@@ -161,6 +161,20 @@ def main(argv=None) -> int:
     wb = tracking.get_tracker(prefix="value")
     wb.summary({"train_config": cfg}, prefix="value")
     aux_w = float(tc.get("aux_weight", 0.0))
+    # Discounted outcome target: y = outcome * gamma ** (end_turn - turn).
+    # None / 0 disables it (original undiscounted outcome target).
+    dg = tc.get("discount_gamma", None)
+    discount_gamma = float(dg) if dg not in (None, 0, 0.0) else None
+    if discount_gamma is not None:
+        print(f"[target] discounted outcome: outcome * {discount_gamma}^(end_turn - turn); "
+              f"best checkpoint on val MSE of that target", flush=True)
+    turns_rem = torch.as_tensor(np.asarray(cache.turns_remaining, dtype=np.float32))
+
+    def discounted(y: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        if discount_gamma is None:
+            return y
+        rem = turns_rem[rows.cpu()].to(y.device)
+        return y * torch.pow(torch.full_like(rem, discount_gamma), rem)
     t_start = time.time()
     stopped_early = False
     stale = int(best.get("stale", 0))
@@ -179,6 +193,12 @@ def main(argv=None) -> int:
         if len(val_ds):
             pv = predict(model, val_ds, int(tc.get("eval_batch_size", 512)))
             vm = value_metrics(pv["v"], pv["y"])
+            if discount_gamma is not None:
+                yd = pv["y"] * discount_gamma ** cache.turns_remaining[pv["row"]].astype(np.float64)
+                vm["disc_mse"] = float(np.mean((pv["v"] - yd) ** 2))
+                vm["disc_corr"] = float(np.corrcoef(pv["v"], yd)[0, 1]) if len(yd) > 1 else float("nan")
+                vm["outcome_brier"] = vm.get("brier")
+                vm["brier"] = vm["disc_mse"]  # selection metric in discounted mode
         ev_s = time.time() - t_ev
         n = max(1, sums["n"])
         row = {"epoch": epoch, "step": step, "tag": tag,
@@ -228,7 +248,8 @@ def main(argv=None) -> int:
             v, aux = model.forward_all(b["tokens"], b["pad_mask"], b["globals"])
             w = position_weight(b["turn_frac"], lw_floor, lw_power)
             w = w / w.mean().clamp(min=1e-6)
-            mse = torch.mean(w * (v - b["target"]) ** 2)
+            tgt = discounted(b["target"], b["row"])
+            mse = torch.mean(w * (v - tgt) ** 2)
             loss = mse
             aux_l = torch.zeros((), device=device)
             if aux is not None and aux_w > 0:

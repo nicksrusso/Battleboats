@@ -1,0 +1,12 @@
+# Train value net v0.6.0 on the discounted outcome target (gamma 0.97 per engine turn).
+name: value_net_v0.6.0_discounted
+description: value net on y = outcome * 0.97^(end_turn - turn); same 72k mixed harvest, k128 pool, split and schedule as v0.5.0_mixed_r2; batch 128
+seeds:
+  train: 0
+steps:
+  - name: build_cache
+    cmd: [python, scripts/build_value_cache.py, --config, configs/value_net_v0.6.0_discounted.yaml]
+  - name: train
+    cmd: [python, scripts/train_value.py, --config, configs/value_net_v0.6.0_discounted.yaml, --run-dir, "{run_dir}/train"]
+metrics_file: "{run_dir}/train/summary.json"
+final_checkpoint: "{run_dir}/train/best.pt"
