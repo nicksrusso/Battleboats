@@ -40,7 +40,7 @@ from battleboats.agents.registry import (  # noqa: E402
 )
 from battleboats.agents.scripted_agent import engine_accepts  # noqa: E402
 from battleboats.core.actions import BuildShipAction, EndTurnAction  # noqa: E402
-from battleboats.core.gameEngine import gameEngine  # noqa: E402
+from battleboats.backend_select import make_engine  # noqa: E402
 from battleboats.ui.maps import resolve_map  # noqa: E402
 
 MAX_ACTIONS_PER_TURN = 400  # harness guard; the agent caps itself at 250
@@ -56,7 +56,7 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     try:
         with tempfile.TemporaryDirectory() as td:
             rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
-            engine = gameEngine(str(rm.path))
+            engine = make_engine(rm.path, job.get("backend", "auto"))
             engine.reset(seed=seed)
             max_turns = int(rm.recommended_max_turns)
         out["max_turns"] = max_turns
@@ -178,6 +178,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--backend", choices=("auto", "python", "rust"), default="auto",
+                    help="Engine backend (auto: Rust core when built).")
     args = ap.parse_args(argv)
     args.focal = normalize_agent_kind(args.focal)
     args.opponents = [normalize_agent_kind(o) for o in args.opponents]
@@ -188,7 +190,8 @@ def main(argv=None) -> int:
             for i in range(args.games):
                 seed = args.seed + 1_000_000 * mi + 10_000 * oi + i
                 kinds = (args.focal, opp) if i % 2 == 0 else (opp, args.focal)
-                jobs.append({"map": m, "opponent": opp, "index": i, "seed": seed, "kinds": kinds})
+                jobs.append({"map": m, "opponent": opp, "index": i, "seed": seed, "kinds": kinds,
+                             "backend": args.backend})
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         results = list(ex.map(play_game, jobs, chunksize=1))

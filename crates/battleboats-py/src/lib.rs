@@ -347,6 +347,151 @@ impl Game {
         }
     }
 
+    /// Scenario setup: overwrite a player's cash (does not touch the RNG).
+    fn set_player_cash(&mut self, pid: i64, cash: i64) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        player_or_err(state, pid)?;
+        state.players[pid as usize].cash = cash;
+        Ok(())
+    }
+
+    /// Scenario setup: overwrite a port's stockpile.
+    fn set_port_stockpile(&mut self, x: i32, y: i32, stockpile: i64) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        let port = state
+            .ports
+            .get_mut(&(x, y))
+            .ok_or_else(|| PyValueError::new_err(format!("no port at ({x}, {y})")))?;
+        port.stockpile = stockpile;
+        Ok(())
+    }
+
+    /// Scenario setup: overwrite a ship's cargo.
+    fn set_ship_cargo(&mut self, ship_id: i64, cargo: i64) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        let ship = state
+            .ships
+            .get_mut(&ship_id)
+            .ok_or_else(|| PyValueError::new_err(format!("no ship {ship_id}")))?;
+        ship.cargo = cargo;
+        Ok(())
+    }
+
+    /// Scenario setup: overwrite turn counters / side to move.
+    #[pyo3(signature = (turn = None, current_player = None))]
+    fn set_clock(&mut self, turn: Option<i64>, current_player: Option<i64>) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        if let Some(t) = turn {
+            state.turn = t;
+        }
+        if let Some(c) = current_player {
+            player_or_err(state, c)?;
+            state.current_player = c;
+        }
+        Ok(())
+    }
+
+    /// Scenario setup: insert or replace an enemy-ship sighting for ``pid``.
+    #[allow(clippy::too_many_arguments)]
+    fn set_ship_sighting(
+        &mut self,
+        pid: i64,
+        ship_id: i64,
+        ship_type: &str,
+        x: i32,
+        y: i32,
+        turn_seen: i64,
+        fresh: bool,
+    ) -> PyResult<()> {
+        let kind = ShipType::from_value(ship_type).map_err(core_err)?;
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        player_or_err(state, pid)?;
+        state.players[pid as usize].sightings.insert(
+            ship_id,
+            bb_engine::state::ShipSighting {
+                ship_id,
+                ship_type: kind,
+                position: (x, y),
+                turn_seen,
+                fresh,
+            },
+        );
+        Ok(())
+    }
+
+    /// Scenario setup: insert or replace an enemy-port sighting for ``pid``.
+    #[allow(clippy::too_many_arguments)]
+    fn set_port_sighting(
+        &mut self,
+        pid: i64,
+        x: i32,
+        y: i32,
+        last_known_owner: i64,
+        is_home: bool,
+        turn_seen: i64,
+        fresh: bool,
+    ) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        player_or_err(state, pid)?;
+        state.players[pid as usize].port_sightings.insert(
+            (x, y),
+            bb_engine::state::PortSighting {
+                position: (x, y),
+                last_known_owner,
+                is_home,
+                turn_seen,
+                fresh,
+            },
+        );
+        Ok(())
+    }
+
+    /// Scenario setup: place a ship without refreshing sightings (call
+    /// ``refresh_sightings`` afterwards, as ``gameEngine._spawn_ship`` callers do).
+    fn spawn_ship(&mut self, owner: i64, ship_type: &str, x: i32, y: i32) -> PyResult<i64> {
+        let kind = ShipType::from_value(ship_type).map_err(core_err)?;
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        state.spawn_ship(owner, kind, (x, y)).map_err(core_err)
+    }
+
+    /// Recompute fog sightings for both players (``gameEngine._refresh_sightings``).
+    fn refresh_sightings(&mut self) -> PyResult<()> {
+        let state = self
+            .inner
+            .state
+            .as_mut()
+            .ok_or_else(|| core_err(CoreError::new("game not reset")))?;
+        state.refresh_sightings().map_err(core_err)
+    }
+
     fn set_combat_outcomes(&mut self, pairs: &Bound<'_, PyAny>) -> PyResult<()> {
         let text = py_dumps(pairs)?;
         let raw: Vec<Vec<serde_json::Value>> =
@@ -443,6 +588,12 @@ impl Game {
     fn canonical_json(&self) -> PyResult<String> {
         let state = self.inner.require().map_err(core_err)?;
         Ok(canonical_json(state))
+    }
+
+    /// Canonical fields in Python insertion order (see `ordered_state_json`).
+    fn ordered_state_json(&self) -> PyResult<String> {
+        let state = self.inner.require().map_err(core_err)?;
+        Ok(bb_engine::ordered_state_json(state))
     }
 
     fn state_hash(&self) -> PyResult<String> {

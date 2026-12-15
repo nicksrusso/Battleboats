@@ -13,6 +13,7 @@ from gymnasium.spaces import Space
 from pettingzoo import AECEnv
 
 from battleboats.core.actions import Action
+from battleboats.backend_select import make_engine
 from battleboats.core.gameEngine import gameEngine
 from battleboats.envs import observation
 
@@ -24,7 +25,12 @@ class BattleboatsBaseAEC(AECEnv):
 
     metadata = {"name": "battleboats_base_aec_v0", "is_parallelizable": False}
 
-    def __init__(self, map_json_path: str, max_turns: int = DEFAULT_MAX_TURNS) -> None:
+    def __init__(
+        self,
+        map_json_path: str,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        backend: str = "python",
+    ) -> None:
         """Store config; engine is created in reset()."""
         self.map_json_path = map_json_path
         self.max_turns = max_turns
@@ -33,6 +39,7 @@ class BattleboatsBaseAEC(AECEnv):
         # enumerate_legal per step.
         self.prime_legal_actions = True
         self.possible_agents = self._possible_agents()
+        self.backend = backend
         self.engine: Optional[gameEngine] = None
 
     # ------------------------------------------------------------------ hooks
@@ -143,10 +150,10 @@ class BattleboatsBaseAEC(AECEnv):
         """Construct engine from scenario option or map_json_path + seed."""
         scenario = (options or {}).get("scenario")
         if scenario:
-            self.engine = gameEngine(map_json_path=scenario["map_path"])
+            self.engine = make_engine(scenario["map_path"], self.backend)
             self.engine.reset_from_scenario(scenario)
         else:
-            self.engine = gameEngine(map_json_path=self.map_json_path)
+            self.engine = make_engine(self.map_json_path, self.backend)
             self.engine.reset(seed=seed)
 
     def _sync_agent_selection(self) -> None:

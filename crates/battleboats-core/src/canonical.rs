@@ -55,6 +55,71 @@ pub fn canonical_json(state: &GameState) -> String {
     ])
 }
 
+/// Like `canonical_json`, but keeps insertion order of ships, ports and
+/// sightings (Python dict order) instead of sorting. Used by the Python
+/// facade so token order matches the reference engine.
+pub fn ordered_state_json(state: &GameState) -> String {
+    let players = json_array(
+        state
+            .players
+            .iter()
+            .map(|player| {
+                let ship_sightings = json_array(
+                    player
+                        .sightings
+                        .values()
+                        .map(ship_sighting_json)
+                        .collect::<Vec<_>>(),
+                );
+                let port_sightings = json_array(
+                    player
+                        .port_sightings
+                        .values()
+                        .map(port_sighting_json)
+                        .collect::<Vec<_>>(),
+                );
+                json_object(&[
+                    ("cash", json_i64(player.cash)),
+                    (
+                        "home_port",
+                        json_pos(player.home_port.0, player.home_port.1),
+                    ),
+                    ("id", json_i64(player.id)),
+                    ("port_sightings", port_sightings),
+                    ("ship_sightings", ship_sightings),
+                ])
+            })
+            .collect::<Vec<_>>(),
+    );
+    let ports = json_array(state.ports.values().map(port_json));
+    let ships = json_array(state.ships.values().map(ship_json));
+    let terrain = json_array(
+        state
+            .map
+            .terrain_land()
+            .into_iter()
+            .map(|(x, y)| json_pos(x, y)),
+    );
+    let winner = match state.winner {
+        Some(id) => json_i64(id),
+        None => "null".to_string(),
+    };
+    json_object(&[
+        ("current_player", json_i64(state.current_player)),
+        ("height", json_i64(i64::from(state.map.height))),
+        ("kill_curve_k", format_python_json_float(state.kill_curve_k)),
+        ("next_ship_id", json_i64(state.next_ship_id)),
+        ("players", players),
+        ("ports", ports),
+        ("schema_version", json_i64(SCHEMA_VERSION)),
+        ("ships", ships),
+        ("terrain_land", terrain),
+        ("turn", json_i64(state.turn)),
+        ("width", json_i64(i64::from(state.map.width))),
+        ("winner", winner),
+    ])
+}
+
 pub fn state_hash(state: &GameState) -> String {
     hash_canonical_json(&canonical_json(state))
 }

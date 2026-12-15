@@ -19,8 +19,14 @@ class BattleboatsAEC(BattleboatsBaseAEC):
 
     metadata = {"name": "battleboats_aec_v0", "is_parallelizable": False}
 
-    def __init__(self, map_json_path: str, max_turns: int = DEFAULT_MAX_TURNS) -> None:
-        super().__init__(map_json_path=map_json_path, max_turns=max_turns)
+    def __init__(
+        self,
+        map_json_path: str,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        backend: str = "auto",
+    ) -> None:
+        """``backend`` ``auto`` steps the Rust core when it is built (default)."""
+        super().__init__(map_json_path=map_json_path, max_turns=max_turns, backend=backend)
 
     def _possible_agents(self) -> list[str]:
         return list(AGENTS)

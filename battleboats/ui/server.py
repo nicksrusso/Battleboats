@@ -23,6 +23,7 @@ _CHECKPOINT_DIR = Path("runs")
 _DEVICE = "auto"
 _MAP_DIR = Path("runs/play_maps")
 _AUTO_PLAY = False
+_BACKEND = "auto"
 
 
 def list_checkpoints(root: Path) -> List[Path]:
@@ -150,6 +151,7 @@ def _start_from_params(params: dict) -> PlaySession:
         device=_DEVICE,
         llm_model=llm_model,
         llm_reasoning=llm_reasoning,
+        backend=_BACKEND,
     )
     return _SESSION
 
@@ -290,11 +292,13 @@ def serve(
     port: int = 8765,
     checkpoint_dir: Path = Path("runs"),
     device: str = "auto",
+    backend: str = "auto",
     *,
     initial_session: Optional[PlaySession] = None,
     auto_play: bool = False,
 ) -> None:
-    global _CHECKPOINT_DIR, _DEVICE, _MAP_DIR, _SESSION, _AUTO_PLAY
+    global _CHECKPOINT_DIR, _DEVICE, _MAP_DIR, _SESSION, _AUTO_PLAY, _BACKEND
+    _BACKEND = backend
     _CHECKPOINT_DIR = Path(checkpoint_dir)
     _DEVICE = device
     _MAP_DIR = _CHECKPOINT_DIR / "play_maps"
@@ -306,5 +310,5 @@ def serve(
     extra = ""
     if _SESSION is not None and getattr(_SESSION, "log_path", None):
         extra = f"  (game log {_SESSION.log_path})"
-    print(f"Battleboats UI at http://{host}:{actual_port}  (checkpoints in {_CHECKPOINT_DIR}){extra}", flush=True)
+    print(f"Battleboats UI at http://{host}:{actual_port}  (checkpoints in {_CHECKPOINT_DIR}, engine {_BACKEND}){extra}", flush=True)
     httpd.serve_forever()

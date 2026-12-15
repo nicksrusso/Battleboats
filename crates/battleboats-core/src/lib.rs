@@ -19,7 +19,7 @@ pub mod state;
 pub mod tables;
 
 pub use action::{decode_json, Action};
-pub use canonical::{canonical_json, hash_canonical_json, state_from_canonical_json, state_hash};
+pub use canonical::{ordered_state_json, canonical_json, hash_canonical_json, state_from_canonical_json, state_hash};
 pub use error::{CoreError, CoreResult};
 pub use jsonfmt::format_python_json_float;
 pub use map::Map;

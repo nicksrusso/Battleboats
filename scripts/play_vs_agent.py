@@ -2,7 +2,8 @@
 
     poetry run python scripts/play_vs_agent.py --checkpoint-dir runs --port 8765
 
-Open the printed URL. One game at a time. The scripted opponent sees the
+Open the printed URL. One game at a time. The board steps the Rust core by default (``--backend python`` for the
+reference engine). The scripted opponent sees the
 whole board; a checkpoint uses the same fog and action masks as training.
 """
 
@@ -28,15 +29,14 @@ def main() -> None:
         "--backend",
         choices=("auto", "python", "rust"),
         default="auto",
-        help="Recorded for the session. The interactive board still steps the "
-        "Python reference engine because the UI reads its numpy grids. "
-        "Harvest and scripted self-play honor this flag.",
+        help="Engine for the interactive board. auto (default) uses the Rust core "
+        "when battleboats_core is built, else the Python reference engine.",
     )
     args = parser.parse_args()
     from battleboats.backend_select import resolve_backend
 
-    resolve_backend(args.backend)
-    serve(args.host, args.port, args.checkpoint_dir, args.device)
+    backend = resolve_backend(args.backend)
+    serve(args.host, args.port, args.checkpoint_dir, args.device, backend=backend)
 
 
 if __name__ == "__main__":
