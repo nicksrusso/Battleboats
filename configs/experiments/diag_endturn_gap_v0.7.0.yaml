@@ -1,0 +1,15 @@
+# EndTurn gap diagnostic rerun with v0.7.0 zero-sum net (and v0.6.0 reference), leaf_perspective to_move and root.
+name: diag_endturn_gap_v0.7.0
+description: EndTurn vs cheap-buy root Q gap, v0.7.0 zero-sum and v0.6.0, leaf_perspective to_move and root
+seeds:
+  sample: 0
+steps:
+  - name: diag
+    cmd: [python, scripts/diag_endturn_gap.py,
+          --positions, /home/nick/Desktop/repos/Battleboats-landing-diag/runs/diag_landing_purchase_v0.1.0/20261215_182818/diag/positions.jsonl,
+          --output-dir, "{run_dir}/diag",
+          --net, v0.6.0=/home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt:0.97,
+          --net, v0.7.0=/home/nick/Desktop/repos/Battleboats-persp/runs/value_net_v0.7.0_zerosum/20261215_195759/train/best.pt:0.97,
+          --perspectives, to_move, root,
+          --device, cuda]
+metrics_file: "{run_dir}/diag/summary.json"
