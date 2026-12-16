@@ -109,7 +109,8 @@ def main(argv=None) -> int:
         build_value_cache(dc["harvest_dir"], cache_dir, k_pool=dc["k_pool"], seed=dc.get("seed", 0),
                           val_frac=dc["val_frac"], test_frac=dc["test_frac"], workers=dc.get("cache_workers", 2),
                           weight_floor=float(dc.get("sample_weight_floor", 1.0)),
-                          weight_power=float(dc.get("sample_weight_power", 1.0)))
+                          weight_power=float(dc.get("sample_weight_power", 1.0)),
+                          paired=bool(dc.get("paired_views", False)))
     cache = ValueCache(cache_dir)
     inc = bool(dc.get("include_draws", False))
     sw_floor = float(dc.get("sample_weight_floor", 1.0))
@@ -170,6 +171,36 @@ def main(argv=None) -> int:
               f"best checkpoint on val MSE of that target", flush=True)
     turns_rem = torch.as_tensor(np.asarray(cache.turns_remaining, dtype=np.float32))
 
+    # Zero-sum training under fog (v0.7.0): for rows whose other-seat view of the
+    # same state is in the cache, also supervise that view with its own
+    # (negated) discounted target, and penalise (v_seat + v_other_seat)^2.
+    zs_partner = bool(tc.get("zerosum_partner_supervision", False))
+    zs_w = float(tc.get("zerosum_consistency_weight", 0.0) or 0.0)
+    zs_on = zs_partner or zs_w > 0
+    partner_np = None
+    if zs_on:
+        if cache.partner is None:
+            raise SystemExit("[zerosum] cache has no partner column; build it with data.paired_views: true")
+        partner_np = np.asarray(cache.partner, dtype=np.int64)
+        cov = float((partner_np >= 0).mean())
+        print(f"[zerosum] partner supervision {zs_partner}, consistency weight {zs_w}; "
+              f"rows with the other seat's view: {cov:.3f}", flush=True)
+
+    def partner_batch(rows: torch.Tensor):
+        """Collated batch of the partner rows of ``rows`` (-1 = none) and a mask."""
+        pr = partner_np[rows.cpu().numpy()]
+        has = pr >= 0
+        idx = np.nonzero(has)[0]
+        if len(idx) == 0:
+            return None, idx
+        items = []
+        for q in pr[idx]:
+            q = int(q)
+            items.append((cache.row_tokens(q), cache.globals[q], float(cache.outcome[q]), float(cache.returns[q]),
+                          float(cache.turn_frac[q]), int(cache.seat[q]), q))
+        from battleboats.training.value_data import collate_value as _cv
+        return move_batch(_cv(items), device), idx
+
     def discounted(y: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
         if discount_gamma is None:
             return y
@@ -203,6 +234,7 @@ def main(argv=None) -> int:
         n = max(1, sums["n"])
         row = {"epoch": epoch, "step": step, "tag": tag,
                "train_loss": sums["loss"] / n, "train_mse": sums["mse"] / n, "train_aux": sums["aux"] / n,
+               "train_consistency": sums.get("cons", 0.0) / n,
                "val_mse": vm.get("mse"), "val_acc": vm.get("sign_acc"), "val_brier": vm.get("brier"), "val_logloss": vm.get("logloss"),
                "epoch_s": round(epoch_s, 1), "eval_s": round(ev_s, 1),
                "time": datetime.now(ZoneInfo("America/Chicago")).strftime("%H:%M:%S %Z")}
@@ -238,22 +270,45 @@ def main(argv=None) -> int:
                         num_workers=nw, persistent_workers=False, pin_memory=use_cuda)
         model.train()
         t_ep = time.time()
-        sums = {"loss": 0.0, "mse": 0.0, "aux": 0.0, "n": 0}
+        sums = {"loss": 0.0, "mse": 0.0, "aux": 0.0, "cons": 0.0, "n": 0}
         for i, b in enumerate(dl):
             if i >= steps_per_epoch:
                 break
             for pg in opt.param_groups:
                 pg["lr"] = lr_at(step, total_steps, float(tc["lr"]), int(tc.get("warmup_steps", 0)))
             b = move_batch(b, device)
+            cons_l = torch.zeros((), device=device)
+            pb = None
             v, aux = model.forward_all(b["tokens"], b["pad_mask"], b["globals"])
             w = position_weight(b["turn_frac"], lw_floor, lw_power)
             w = w / w.mean().clamp(min=1e-6)
             tgt = discounted(b["target"], b["row"])
             mse = torch.mean(w * (v - tgt) ** 2)
             loss = mse
-            aux_l = torch.zeros((), device=device)
+            if zs_on:
+                pb, pidx = partner_batch(b["row"])
+                auxp = None
+                if pb is not None:
+                    vp, auxp = model.forward_all(pb["tokens"], pb["pad_mask"], pb["globals"])
+                    sel = torch.as_tensor(pidx, device=device, dtype=torch.long)
+                    wp = w[sel]
+                    if zs_partner:
+                        ptgt = discounted(pb["target"], pb["row"])
+                        pmse = torch.mean(wp * (vp - ptgt) ** 2)
+                        mse = 0.5 * (mse + pmse)
+                        loss = mse
+                        if auxp is not None and aux is not None and aux_w > 0:
+                            aux_l = 0.5 * (torch.mean(w * (aux - b["returns"]) ** 2)
+                                           + torch.mean(wp * (auxp - pb["returns"]) ** 2))
+                    if zs_w > 0:
+                        cons_l = torch.mean(wp * (v[sel] + vp) ** 2) / wp.mean().clamp(min=1e-6)
+                        loss = loss + zs_w * cons_l
+            zs_aux_done = zs_on and zs_partner and pb is not None and auxp is not None and aux is not None and aux_w > 0
+            if not zs_aux_done:
+                aux_l = torch.zeros((), device=device)
             if aux is not None and aux_w > 0:
-                aux_l = torch.mean(w * (aux - b["returns"]) ** 2)
+                if not zs_aux_done:
+                    aux_l = torch.mean(w * (aux - b["returns"]) ** 2)
                 loss = loss + aux_w * aux_l
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -264,6 +319,7 @@ def main(argv=None) -> int:
             sums["loss"] += loss.item() * n
             sums["mse"] += mse.item() * n
             sums["aux"] += aux_l.item() * n
+            sums["cons"] += cons_l.item() * n
             sums["n"] += n
             step += 1
             if int(tc.get("log_every", 0)) and step % int(tc["log_every"]) == 0:

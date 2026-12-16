@@ -1,0 +1,13 @@
+# Train value net v0.7.0: discounted outcome (gamma 0.97) + zero-sum under fog
+# (both seats' views with negated targets + consistency loss on (v0 + v1)^2).
+name: value_net_v0.7.0_zerosum
+description: value net v0.7.0 zero-sum under fog; paired both-seat views, partner supervision and (v0+v1)^2 consistency; discounted target gamma 0.97; batch 128
+seeds:
+  train: 0
+steps:
+  - name: build_cache
+    cmd: [python, scripts/build_value_cache.py, --config, configs/value_net_v0.7.0_zerosum.yaml]
+  - name: train
+    cmd: [python, scripts/train_value.py, --config, configs/value_net_v0.7.0_zerosum.yaml, --run-dir, "{run_dir}/train"]
+metrics_file: "{run_dir}/train/summary.json"
+final_checkpoint: "{run_dir}/train/best.pt"

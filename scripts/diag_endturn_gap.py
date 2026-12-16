@@ -79,11 +79,15 @@ def root_rows(root):
     return rows
 
 
+PERSPECTIVE = "to_move"
+
+
 def run_root(e, me, net, iterations, gamma, seed):
     import battleboats.agents.godmode_mcts as gm
 
     return gm._run_search(e, me, random.Random(seed), iterations, 1.41421356237, net, leaf_batch=32,
-                          rollout_steps=0, leaf_cfg=gm.LeafConfig(turn_discount=gamma))
+                          rollout_steps=0,
+                          leaf_cfg=gm.LeafConfig(turn_discount=gamma, leaf_perspective=PERSPECTIVE))
 
 
 def gap_stats(root) -> Dict[str, Any]:
@@ -162,26 +166,47 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--positions", type=Path, required=True)
     ap.add_argument("--output-dir", type=Path, required=True)
-    ap.add_argument("--v060", required=True)
-    ap.add_argument("--v050", required=True)
+    ap.add_argument("--v060", default=None)
+    ap.add_argument("--v050", default=None)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--per-source", type=int, default=30)
     ap.add_argument("--max-cash", type=int, default=150, help="only positions with cash below this (cheap buys affordable, Landing not)")
     ap.add_argument("--iters", type=int, default=200)
     ap.add_argument("--iters-high", type=int, default=1600)
     ap.add_argument("--opp-samples", type=int, default=16)
+    ap.add_argument("--net", action="append", default=[], metavar="NAME=PATH[:GAMMA]",
+                    help="override the nets (repeatable); default v0.6.0 (gamma 0.97) and v0.5.0 (gamma 1)")
+    ap.add_argument("--perspectives", nargs="+", default=["to_move"], choices=["to_move", "root"],
+                    help="leaf_perspective values to run the searches under")
     args = ap.parse_args()
+    # PERSPECTIVE is set per net below via globals()
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     sample = load_sample(args.positions, args.per_source, args.max_cash)
     print(f"[sample] {len(sample)} positions with cash < {args.max_cash}: "
           f"{dict(Counter(p['source'] for p in sample))}", flush=True)
-    nets = {"v0.6.0": (load_mcts_value_net(args.v060, args.device), 0.97),
-            "v0.5.0": (load_mcts_value_net(args.v050, args.device), 1.0)}
+    if args.net:
+        nets = {}
+        for spec in args.net:
+            nm, rest = spec.split("=", 1)
+            path, _, gam = rest.rpartition(":")
+            if not path:
+                path, gam = rest, "0.97"
+            nets[nm] = (load_mcts_value_net(path, args.device), float(gam))
+    else:
+        nets = {"v0.6.0": (load_mcts_value_net(args.v060, args.device), 0.97),
+                "v0.5.0": (load_mcts_value_net(args.v050, args.device), 1.0)}
     details = []
     summary: Dict[str, Any] = {"n_positions": len(sample), "by_source": dict(Counter(p["source"] for p in sample))}
-    for nname, (net, gamma) in nets.items():
+    base_nets = nets
+    nets = {}
+    for persp in args.perspectives:
+        for nm, v in base_nets.items():
+            nets[nm if len(args.perspectives) == 1 and persp == "to_move" else f"{nm}/{persp}"] = (v, persp)
+    for nname, ((net, gamma), _persp) in nets.items():
+        globals()["PERSPECTIVE"] = _persp
+        print(f"[{nname}] leaf_perspective {PERSPECTIVE}", flush=True)
         rows = []
         for i, p in enumerate(sample):
             e = engine_from_json(p["state"])
