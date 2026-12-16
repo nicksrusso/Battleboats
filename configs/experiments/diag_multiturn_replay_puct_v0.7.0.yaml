@@ -1,0 +1,21 @@
+# Multi-turn replay, v0.7.0 zero-sum net, leaf_perspective root: UCT vs PUCT (plan-head clone prior) c_puct 1.5 and 3.0, 200 iterations.
+name: diag_multiturn_replay_puct_v0.7.0
+description: multi-turn replay v0.7.0, root perspective, UCT vs PUCT c_puct 1.5/3.0, 200 iterations, same 8 starts, 10 turns vs random
+seeds:
+  starts: 0
+steps:
+  - name: replay
+    cmd: [python, scripts/diag_multiturn_replay.py,
+          --positions, /home/nick/Desktop/repos/Battleboats-landing-diag/runs/diag_landing_purchase_v0.1.0/20261215_182818/diag/positions.jsonl,
+          --output-dir, "{run_dir}/replay",
+          --checkpoint, /home/nick/Desktop/repos/Battleboats-persp/runs/value_net_v0.7.0_zerosum/20261215_195759/train/best.pt,
+          --turn-discount, "0.97",
+          --device, cuda,
+          --workers, "4",
+          --turns, "10",
+          --per-phase, "2",
+          --iterations, "200",
+          --perspectives, root,
+          --selections, uct, "puct:1.5", "puct:3.0",
+          --prior-checkpoint, /home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt]
+metrics_file: "{run_dir}/replay/summary.json"

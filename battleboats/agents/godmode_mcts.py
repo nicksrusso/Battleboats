@@ -83,10 +83,21 @@ class LeafConfig:
     #             move is the opponent, so the stored value keeps the leaf-side
     #             convention used by negamax backup.
     leaf_perspective: str = "to_move"
+    # Selection rule: "uct" (original UCB1) or "puct" (AlphaZero-style
+    # Q + c_puct * P(a) * sqrt(N_parent) / (1 + N(a)), P from the plan-head clone).
+    selection: str = "uct"
+    c_puct: float = 1.5
+    prior_temperature: float = 1.0
+    prior_checkpoint: Optional[str] = None
+    prior_device: str = "cpu"
 
     def __post_init__(self) -> None:
         if self.leaf_perspective not in ("to_move", "root"):
             raise ValueError(f"leaf_perspective must be 'to_move' or 'root', got {self.leaf_perspective!r}")
+        if self.selection not in ("uct", "puct"):
+            raise ValueError(f"selection must be 'uct' or 'puct', got {self.selection!r}")
+        if self.selection == "puct" and not self.prior_checkpoint:
+            raise ValueError("selection='puct' needs prior_checkpoint (plan-head clone)")
 
     @property
     def is_default(self) -> bool:
@@ -98,6 +109,7 @@ class LeafConfig:
             and not self.prior
             and self.rollout_policy == "tactical"
             and self.leaf_perspective == "to_move"
+            and self.selection == "uct"
         )
 
 
@@ -133,6 +145,8 @@ class Node:
     total_value: float = 0.0  # from the perspective of side_to_move (negamax)
     engine_turn: int = 0  # engine turn at this node (turn discount)
     widened: bool = False  # progressive widening: untried actions already prior-ordered
+    action_priors: Optional[dict] = None  # PUCT: action key -> prior probability
+    engine_ref: Any = None  # PUCT: engine state AT this node (for deferred prior eval)
 
 
 def load_mcts_value_net(checkpoint: str | Path, device: str = "auto") -> "ValueNet":
@@ -209,18 +223,30 @@ def _run_search(
     remaining = max(0, int(iterations))
     if target_visits is not None:
         remaining = min(remaining, max(0, int(target_visits) - int(root.visits)))
+    use_puct = leaf_cfg.selection == "puct"
+    pending: list = []  # PUCT nodes whose prior is computed with the next leaf batch
+    if use_puct:
+        if root.action_priors is None:
+            root.engine_ref = engine.clone()
+            _fill_priors([root], leaf_cfg)
     while remaining > 0:
         take = min(batch_size, remaining)
         remaining -= take
         jobs: list[tuple[Node, object, list[Node]]] = []
         for _ in range(take):
             sim = engine.clone()
-            leaf = _select(root, sim, c, rng, leaf_cfg, value_net)
-            if not sim.is_terminal() and leaf.untried_actions and _may_widen(leaf, leaf_cfg):
-                leaf = _expand(leaf, sim, rng)
+            if use_puct:
+                leaf = _select_puct(root, sim, rng, leaf_cfg, pending)
+            else:
+                leaf = _select(root, sim, c, rng, leaf_cfg, value_net)
+                if not sim.is_terminal() and leaf.untried_actions and _may_widen(leaf, leaf_cfg):
+                    leaf = _expand(leaf, sim, rng)
             path = _path_to(leaf)
             _apply_virtual_loss(path, virtual_loss)
             jobs.append((leaf, sim, path))
+        if use_puct and pending:
+            _fill_priors(pending, leaf_cfg)
+            pending = []
         values = _evaluate_batch(
             [sim for _, sim, _ in jobs],
             [leaf_.side_to_move for leaf_, _, _ in jobs],
@@ -582,6 +608,90 @@ def _order_by_prior(
     jitter = [rng.random() if rng is not None else 0.0 for _ in actions]
     order = sorted(range(len(actions)), key=lambda i: (scores[i], jitter[i]))
     node.untried_actions = [actions[i] for i in order]  # pop() takes the last = best
+
+
+def _akey(a) -> tuple:
+    return tuple(a) if isinstance(a, (list, tuple)) else (a,)
+
+
+def _fill_priors(nodes: list, cfg: LeafConfig) -> None:
+    """Compute clone priors for ``nodes`` (deduplicated) in one batched call."""
+    from battleboats.agents.clone_prior import clone_priors, load_prior_net
+
+    todo = []
+    seen = set()
+    for n in nodes:
+        if n.action_priors is None and id(n) not in seen and n.engine_ref is not None:
+            seen.add(id(n))
+            todo.append(n)
+    if not todo:
+        return
+    net = load_prior_net(cfg.prior_checkpoint, cfg.prior_device)
+    states = []
+    for n in todo:
+        eng = n.engine_ref
+        legal = list(n.untried_actions) + [ch.action_in for ch in n.children]
+        states.append((eng, int(n.side_to_move), legal))
+    res = clone_priors(net, states, temperature=float(cfg.prior_temperature), max_batch=128)
+    for n, pr in zip(todo, res):
+        n.action_priors = pr
+        n.engine_ref = None
+
+
+def _expand_action(node: Node, engine: "gameEngine", act) -> Node:
+    """Expand a SPECIFIC untried action of ``node`` (PUCT picks which one)."""
+    node.untried_actions.remove(act)
+    engine.step(action=act)
+    untried = engine.enumerate_legal(current_player_of(engine)) if not engine.is_terminal() else []
+    child = Node(parent=node, action_in=act, side_to_move=current_player_of(engine),
+                 untried_actions=untried, engine_turn=turn_of(engine))
+    node.children.append(child)
+    return child
+
+
+def _puct_score(q: float, prior: float, parent_visits: int, n: int, c_puct: float) -> float:
+    return q + float(c_puct) * float(prior) * math.sqrt(max(1, parent_visits)) / (1.0 + n)
+
+
+def _select_puct(root: Node, engine: "gameEngine", rng: random.Random, cfg: LeafConfig, pending: list) -> Node:
+    """Descend with PUCT; expand the selected untried action (lazy expansion).
+
+    At a node, candidates are its expanded children plus (if widening allows)
+    its untried actions, which count as N=0, Q=0 (first-play urgency 0). The
+    chosen untried action is expanded and becomes the leaf. A node whose prior
+    is still pending (queued in this batch) is treated as a leaf, so its prior
+    is evaluated together with the leaf batch before the next batch uses it.
+    Returns the leaf node.
+    """
+    node = root
+    while True:
+        if engine.is_terminal():
+            return node
+        if node.action_priors is None:
+            return node
+        cands = []
+        for ch in node.children:
+            q = ch.total_value / ch.visits if ch.visits else 0.0
+            if ch.side_to_move != node.side_to_move:
+                q = -q
+            pr = node.action_priors.get(_akey(ch.action_in), 0.0)
+            cands.append((_puct_score(q, pr, node.visits, ch.visits, cfg.c_puct), rng.random(), ch, None))
+        if node.untried_actions and _may_widen(node, cfg):
+            for a in node.untried_actions:
+                pr = node.action_priors.get(_akey(a), 0.0)
+                cands.append((_puct_score(0.0, pr, node.visits, 0, cfg.c_puct), rng.random(), None, a))
+        if not cands:
+            return node
+        best = max(cands, key=lambda t: (t[0], t[1]))
+        if best[2] is not None:
+            engine.step(best[2].action_in)
+            node = best[2]
+            continue
+        child = _expand_action(node, engine, best[3])
+        if not engine.is_terminal() and child.untried_actions:
+            child.engine_ref = engine.clone()
+            pending.append(child)
+        return child
 
 
 def _expand(node: Node, engine: "gameEngine", rng: random.Random) -> Node:

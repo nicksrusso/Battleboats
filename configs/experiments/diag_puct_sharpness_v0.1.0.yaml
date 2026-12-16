@@ -1,0 +1,19 @@
+# Root sharpness + clone agreement, UCT vs PUCT (plan-head clone prior), v0.7.0 and v0.6.0 value nets, leaf_perspective root.
+name: diag_puct_sharpness_v0.1.0
+description: root visit entropy / top-action share / clone agreement, UCT vs PUCT c_puct 1.5 and 3.0, 200 iterations, root perspective
+seeds:
+  sample: 0
+steps:
+  - name: diag
+    cmd: [python, scripts/diag_puct_sharpness.py,
+          --positions, /home/nick/Desktop/repos/Battleboats-landing-diag/runs/diag_landing_purchase_v0.1.0/20261215_182818/diag/positions.jsonl,
+          --output-dir, "{run_dir}/diag",
+          --net, v0.7.0=/home/nick/Desktop/repos/Battleboats-persp/runs/value_net_v0.7.0_zerosum/20261215_195759/train/best.pt,
+          --net, v0.6.0=/home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --prior-checkpoint, /home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt,
+          --variants, uct, "puct:1.5", "puct:3.0",
+          --perspective, root,
+          --iterations, "200",
+          --per-source, "20",
+          --device, cuda]
+metrics_file: "{run_dir}/diag/summary.json"

@@ -44,7 +44,16 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
     me = int(e.current_player)
     params = MctsParams(checkpoint=job["checkpoint"], device=job["device"], iterations=job["iterations"],
                         leaf_batch=32, rollout_steps=0, turn_discount=job["turn_discount"],
-                        leaf_perspective=job["perspective"])
+                        leaf_perspective=job["perspective"],
+                        selection=job.get("selection", "uct"), c_puct=job.get("c_puct", 1.5),
+                        prior_checkpoint=job.get("prior_checkpoint"), prior_device=job["device"])
+    from battleboats.agents.clone_prior import clone_priors, load_prior_net, action_key
+    pnet = load_prior_net(job["prior_checkpoint"], job["device"]) if job.get("prior_checkpoint") else None
+    attacks_taken = 0
+    attack_available = 0
+    clone_agree = 0
+    clone_checks = 0
+    actions_taken: Counter = Counter()
     agent = make_player("mcts:godmode", params)
     rng = random.Random(job["seed"] * 2 + me)
     rr = random.Random(job["seed"] * 7 + 1)
@@ -69,6 +78,16 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             purchase = any(a[0] == "b" for a in legal)
             d = agent.search(e, me, rng)
             a = list(d.action)
+            actions_taken[a[0]] += 1
+            if any(x[0] == "a" for x in legal):
+                attack_available += 1
+                if a[0] == "a":
+                    attacks_taken += 1
+            if pnet is not None:
+                pr = clone_priors(pnet, [(e, me, legal)])[0]
+                top = max(pr, key=pr.get)
+                clone_checks += 1
+                clone_agree += int(tuple(a) == top)
             if purchase:
                 purchases += 1
                 rows = [r for r in d.visits if r["q"] is not None]
@@ -92,7 +111,9 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
             "landings_bought": buys.get("Landing", 0), "landings_delta": land1 - land0,
             "purchases": purchases, "end_chosen_at_purchase": end_chosen,
             "gap_median": med(gaps), "gap_frac_pos": round(sum(g > 0 for g in gaps) / len(gaps), 3) if gaps else None,
-            "gaps": gaps, "terminal": bool(e.is_terminal()), "wall_s": round(time.time() - t0, 1)}
+            "gaps": gaps, "terminal": bool(e.is_terminal()), "wall_s": round(time.time() - t0, 1),
+            "attacks_taken": attacks_taken, "attack_available": attack_available,
+            "clone_agree": clone_agree, "clone_checks": clone_checks, "actions_taken": dict(actions_taken)}
 
 
 def main() -> None:
@@ -108,6 +129,9 @@ def main() -> None:
     ap.add_argument("--per-phase", type=int, default=3)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--sources", nargs="+", default=["mcts:v0.6.0", "clone"])
+    ap.add_argument("--selections", nargs="+", default=["uct"],
+                    help="variants as uct or puct:<c_puct>, e.g. --selections uct puct:1.5 puct:3.0")
+    ap.add_argument("--prior-checkpoint", default=None, help="plan-head clone for PUCT and clone agreement")
     args = ap.parse_args()
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
@@ -134,8 +158,13 @@ def main() -> None:
     jobs = []
     for it in args.iterations:
         for persp in args.perspectives:
+          for sel in args.selections:
+            selname, _, cp = sel.partition(":")
             for s in starts:
-                jobs.append({"variant": f"{persp}@{it}", "perspective": persp, "iterations": it,
+                jobs.append({"variant": f"{persp}@{it}" + ("" if sel == "uct" and args.selections == ["uct"] else f"/{sel}"),
+                             "perspective": persp, "iterations": it,
+                             "selection": selname, "c_puct": float(cp) if cp else 1.5,
+                             "prior_checkpoint": args.prior_checkpoint,
                              "checkpoint": args.checkpoint, "device": args.device, "turn_discount": args.turn_discount,
                              "turns": args.turns, "state": s["state"], "source": s["source"], "phase": s["phase"],
                              "seed": s["seed"]})
@@ -173,6 +202,12 @@ def main() -> None:
             by_seat[seat] = {"n": len(ss), "reached_250": sum(r["reached_250"] for r in ss),
                              "gap_median": med([g for r in ss for g in r["gaps"]])}
         summary["variants"][v]["by_seat"] = by_seat
+        summary["variants"][v]["attacks_taken"] = sum(r["attacks_taken"] for r in rs)
+        summary["variants"][v]["attack_available"] = sum(r["attack_available"] for r in rs)
+        cc = sum(r["clone_checks"] for r in rs)
+        summary["variants"][v]["clone_agreement"] = round(sum(r["clone_agree"] for r in rs) / cc, 3) if cc else None
+        summary["variants"][v]["actions_taken"] = dict(sum((Counter(r["actions_taken"]) for r in rs), Counter()))
+        summary["variants"][v]["terminal_replays"] = sum(1 for r in rs if r["terminal"])
     summary["wall_s"] = round(time.time() - t0, 1)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     for v, s in summary["variants"].items():
