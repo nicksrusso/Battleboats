@@ -45,6 +45,8 @@ class MctsParams:
     # Tree reuse (god-mode only): keep the subtree matching the current position
     # from the previous search and simulate only until the root has `iterations` visits.
     reuse_tree: bool = False
+    # "to_move" (original) or "root": score every leaf from the root player's view.
+    leaf_perspective: str = "to_move"
 
     def leaf(self) -> LeafConfig:
         return LeafConfig(
@@ -56,6 +58,7 @@ class MctsParams:
             pw_min=int(self.pw_min),
             prior=bool(self.prior),
             rollout_policy=str(self.rollout_policy),
+            leaf_perspective=str(self.leaf_perspective),
         )
 
     def to_dict(self) -> Dict[str, Any]:

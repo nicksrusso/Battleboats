@@ -74,6 +74,19 @@ class LeafConfig:
     # or "scripted" (fog scripted agent plays both sides for rollout_steps steps).
     rollout_policy: str = "tactical"
     rollout_doctrine: str = "BALANCED_ADAPTIVE"
+    # Whose fogged observation the value net scores a leaf from:
+    #   "to_move": the side to move at the leaf (original). Under fog the two
+    #             views are not zero-sum, so leaves after an EndTurn (opponent to
+    #             move) are scored from the opponent's view and negated, which
+    #             undervalues ending the turn.
+    #   "root":    always the root player's view; negated when the leaf's side to
+    #             move is the opponent, so the stored value keeps the leaf-side
+    #             convention used by negamax backup.
+    leaf_perspective: str = "to_move"
+
+    def __post_init__(self) -> None:
+        if self.leaf_perspective not in ("to_move", "root"):
+            raise ValueError(f"leaf_perspective must be 'to_move' or 'root', got {self.leaf_perspective!r}")
 
     @property
     def is_default(self) -> bool:
@@ -84,6 +97,7 @@ class LeafConfig:
             and self.pw_c is None
             and not self.prior
             and self.rollout_policy == "tactical"
+            and self.leaf_perspective == "to_move"
         )
 
 
@@ -216,6 +230,7 @@ def _run_search(
             root_turn=root_turn,
             stats=stats,
             leaf_terminal=[sim.is_terminal() for _, sim, _ in jobs] if track else None,
+            root_player=int(player_id),
         )
         for (leaf, _, path), value in zip(jobs, values):
             _undo_virtual_loss(path, virtual_loss)
@@ -538,7 +553,7 @@ def _order_by_prior(
     from battleboats.training.value_net import value_of_observations
 
     scores = [0.0] * len(actions)
-    pend, toks, globs = [], [], []
+    pend, toks, globs, signs = [], [], [], []
     for i, a in enumerate(actions):
         sim = engine.clone()
         sim.step(a)
@@ -549,14 +564,21 @@ def _order_by_prior(
                 scores[i] *= float(cfg.turn_discount) ** max(0, turn_of(sim) - node.engine_turn)
             scores[i] = scores[i] / max(1e-6, float(cfg.leaf_scale)) if cfg.leaf_scale else scores[i]
             continue
-        t, g = observation_of(sim, side)
+        view = side
+        if cfg.leaf_perspective == "root":
+            r = node
+            while r.parent is not None:
+                r = r.parent
+            view = r.side_to_move
+        t, g = observation_of(sim, view)
         pend.append(i)
         toks.append(t)
         globs.append(g)
+        signs.append(1.0 if view == side else -1.0)
     if pend:
         vals = value_of_observations(value_net, toks, globs)
-        for i, v in zip(pend, vals):
-            scores[i] = float(v)
+        for i, v, sg in zip(pend, vals, signs):
+            scores[i] = sg * float(v)
     jitter = [rng.random() if rng is not None else 0.0 for _ in actions]
     order = sorted(range(len(actions)), key=lambda i: (scores[i], jitter[i]))
     node.untried_actions = [actions[i] for i in order]  # pop() takes the last = best
@@ -645,6 +667,7 @@ def _evaluate_batch(
     root_turn: Optional[int] = None,
     stats: Optional[SearchStats] = None,
     leaf_terminal: Optional[list] = None,
+    root_player: Optional[int] = None,
 ) -> list[float]:
     """Score a batch of leaves with at most one value-net forward.
 
@@ -663,6 +686,8 @@ def _evaluate_batch(
     globals_list = []
     budget = max(0, int(rollout_steps))
     discounts = [1.0] * len(engines)
+    root_view = leaf_cfg.leaf_perspective == "root" and root_player is not None
+    view_sign = [1.0] * len(engines)
     for i, (engine, side) in enumerate(zip(engines, sides)):
         if stats is not None:
             stats.simulations += 1
@@ -689,7 +714,11 @@ def _evaluate_batch(
             continue
         if stats is not None:
             stats.net_leaves += 1
-        tokens, globs = observation_of(engine, side)
+        if root_view and int(side) != int(root_player):
+            tokens, globs = observation_of(engine, int(root_player))
+            view_sign[i] = -1.0  # value is from the root player's view; store from the leaf side
+        else:
+            tokens, globs = observation_of(engine, side)
         pending_idx.append(i)
         tokens_list.append(tokens)
         globals_list.append(globs)
@@ -702,7 +731,7 @@ def _evaluate_batch(
         else:
             scored = value_of_observations(value_net, tokens_list, globals_list)
         for i, value in zip(pending_idx, scored):
-            values[i] = float(leaf_cfg.leaf_scale) * float(value) * discounts[i]
+            values[i] = view_sign[i] * float(leaf_cfg.leaf_scale) * float(value) * discounts[i]
     return values
 
 
