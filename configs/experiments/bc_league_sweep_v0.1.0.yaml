@@ -1,0 +1,19 @@
+# Round-robin among the six v0.6.0 plan-head BC clones (DAgger iter2), policy vs policy, sampling, no search.
+# runs/bc_clones_v0.6.0/<DOCTRINE>.pt are symlinks to each clone's train_iter2/best.pt (the driver makes them).
+name: bc_league_sweep_v0.1.0
+description: 6 BC clones round robin, 21 pairings incl. mirrors, 20 games each (seats alternate), 48x24, seeds 950000-950019
+seeds:
+  games: 950000
+steps:
+  - name: sweep
+    cmd: [python, scripts/bc_league_sweep.py,
+          --clone, "ECONOMIC_BOOM={repo}/runs/bc_clones_v0.6.0/ECONOMIC_BOOM.pt",
+          --clone, "BALANCED_ADAPTIVE={repo}/runs/bc_clones_v0.6.0/BALANCED_ADAPTIVE.pt",
+          --clone, "RAIDER_BLITZ={repo}/runs/bc_clones_v0.6.0/RAIDER_BLITZ.pt",
+          --clone, "WOLFPACK_STEALTH={repo}/runs/bc_clones_v0.6.0/WOLFPACK_STEALTH.pt",
+          --clone, "CAPITAL_ARMADA={repo}/runs/bc_clones_v0.6.0/CAPITAL_ARMADA.pt",
+          --clone, "ISLAND_HOPPER={repo}/runs/bc_clones_v0.6.0/ISLAND_HOPPER.pt",
+          --games, "20", --seed, "950000", --map, 48x24, --workers, "4",
+          --output-dir, "{run_dir}/sweep"]
+    done_if: "{run_dir}/sweep/summary.json"
+metrics_file: "{run_dir}/sweep/summary.json"
