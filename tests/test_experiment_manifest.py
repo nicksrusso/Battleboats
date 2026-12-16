@@ -676,3 +676,29 @@ def test_failed_step_marks_run_failed(tmp_path):
     m = json.loads((rd / "run.json").read_text())
     assert m["status"] == "failed"
     assert [s["name"] for s in m["steps"]] == ["boom"]
+
+
+# ---- experiment.py: done_if / --resume / gpu lock ----
+def test_experiment_done_if_resume_and_gpu_lock(tmp_path: Path) -> None:
+    from scripts import experiment as exp
+
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "name": "t_resume",
+        "steps": [
+            {"name": "a", "cmd": ["python", "-c", "open(r'{run_dir}/a.txt','w').write('x')"],
+             "done_if": "{run_dir}/a.txt", "gpu": True},
+            {"name": "b", "cmd": ["python", "-c", "import sys; sys.exit(1)"]},
+        ],
+    }))
+    runs = tmp_path / "runs"
+    exp.main([str(cfg), "--runs-root", str(runs), "--no-wandb"])  # step b fails
+    (run_dir,) = list((runs / "t_resume").iterdir())
+    assert (run_dir / "a.txt").exists()
+    assert (runs / ".gpu.lock").exists()
+    (run_dir / "a.txt").write_text("keep")
+    exp.main([str(cfg), "--runs-root", str(runs), "--no-wandb", "--resume", str(run_dir)])
+    assert (run_dir / "a.txt").read_text() == "keep"  # skipped on resume
+    steps = load_manifest(run_dir)["steps"]
+    assert any(s.get("skipped") for s in steps)
+    assert len(list((runs / "t_resume").iterdir())) == 1
