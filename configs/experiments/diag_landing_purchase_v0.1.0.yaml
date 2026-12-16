@@ -1,0 +1,23 @@
+# Why value-net MCTS does not save for / buy a Landing (cost 250).
+# Short MCTS-vs-random games (turn cap 40, both nets) + plan-head BC clone games,
+# then purchase-decision root stats, forced cash>=250 searches, and cash-matched
+# value-net counterfactuals for v0.5.0_mixed_r2 and v0.6.0_discounted.
+name: diag_landing_purchase_v0.1.0
+description: landing purchase diagnostic; MCTS 200 iterations, leaf_batch 32, rollout 0; v0.6.0 backup gamma 0.97
+seeds:
+  mcts: 900000
+  clone: 710000
+steps:
+  - name: diag
+    cmd: [python, scripts/diag_landing_purchase.py,
+          --output-dir, "{run_dir}/diag",
+          --v050, /home/nick/Desktop/repos/Battleboats/runs/value_net_v0.5.0_mixed_r2/20261125_190602/best.pt,
+          --v060, /home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --clone, /home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt,
+          --device, cuda,
+          --workers, "4",
+          --mcts-games, "4",
+          --clone-games, "6",
+          --max-turns, "40",
+          --per-source, "30"]
+metrics_file: "{run_dir}/diag/summary.json"
