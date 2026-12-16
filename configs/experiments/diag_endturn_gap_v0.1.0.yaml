@@ -1,0 +1,16 @@
+# Why EndTurn scores below buying a cheap ship inside value-net MCTS.
+# Reuses purchase positions from diag_landing_purchase_v0.1.0; discount / perspective /
+# opponent / visits / income decomposition, v0.6.0 discounted net and v0.5.0 reference.
+name: diag_endturn_gap_v0.1.0
+description: EndTurn vs cheap-buy root Q gap decomposition on stored purchase positions (cash < 150)
+seeds:
+  sample: 0
+steps:
+  - name: diag
+    cmd: [python, scripts/diag_endturn_gap.py,
+          --positions, /home/nick/Desktop/repos/Battleboats-landing-diag/runs/diag_landing_purchase_v0.1.0/20261215_182818/diag/positions.jsonl,
+          --output-dir, "{run_dir}/diag",
+          --v050, /home/nick/Desktop/repos/Battleboats/runs/value_net_v0.5.0_mixed_r2/20261125_190602/best.pt,
+          --v060, /home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --device, cuda]
+metrics_file: "{run_dir}/diag/summary.json"
