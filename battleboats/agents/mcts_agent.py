@@ -47,6 +47,12 @@ class MctsParams:
     reuse_tree: bool = False
     # "to_move" (original) or "root": score every leaf from the root player's view.
     leaf_perspective: str = "to_move"
+    # "uct" (original) or "puct" with the plan-head clone prior.
+    selection: str = "uct"
+    c_puct: float = 1.5
+    prior_temperature: float = 1.0
+    prior_checkpoint: Optional[str] = None
+    prior_device: str = "cpu"
 
     def leaf(self) -> LeafConfig:
         return LeafConfig(
@@ -59,6 +65,11 @@ class MctsParams:
             prior=bool(self.prior),
             rollout_policy=str(self.rollout_policy),
             leaf_perspective=str(self.leaf_perspective),
+            selection=str(self.selection),
+            c_puct=float(self.c_puct),
+            prior_temperature=float(self.prior_temperature),
+            prior_checkpoint=self.prior_checkpoint,
+            prior_device=str(self.prior_device),
         )
 
     def to_dict(self) -> Dict[str, Any]:
