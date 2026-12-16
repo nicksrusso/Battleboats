@@ -296,7 +296,7 @@ class gameEngine:
         merchant.cargo = 0
 
     def _tick_port_income(self, player_id: int) -> None:
-        """Apply production for one player at the start of their turn. Home port
+        """Apply one turn of production for one player, at the end of their turn. Home port
         converts directly to cash; other owned ports accumulate raw materials
         needing a merchant to monetize."""
         player = self.players[player_id]
@@ -315,12 +315,13 @@ class gameEngine:
         # self.turn counts rounds; increments after player 1 finishes their turn.
         if self.current_player == 1:
             self.turn += 1
-        # Hand control over, then apply the new player's start-of-turn income.
-        # Income lives at start-of-turn (not end-of-turn) so EndTurn carries
-        # no economic delta from the actor's perspective — income arrives
-        # "automatically" and is not a reward MCTS should chase by ending early.
-        self.current_player = 1 - self.current_player
+        # End-of-turn income: the player ending its turn is paid, then control
+        # passes. Income used to be paid to the incoming player at the start of
+        # its turn, which skipped player 0's first turn (no handover precedes
+        # it), so player 1 was always one income tick ahead. Paying the outgoing
+        # player gives both seats the same income before each of their turns.
         self._tick_port_income(self.current_player)
+        self.current_player = 1 - self.current_player
 
     # ------------------------------------------------------------------ internal helpers
     def _new_ship_id(self) -> int:

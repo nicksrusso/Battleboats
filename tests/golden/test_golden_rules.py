@@ -515,19 +515,23 @@ def test_economy_merchant_builder_and_capture_win(
     e.reset(seed=0)
     assert e.canonical_state()["players"][0]["cash"] == 250
 
-    # Complete round 0 -> on P0's turn start (after P1 ends turn), P0 gets +50 cash and sat (3,1) gets +25 stockpile.
-    # Also on P1's turn start (after P0 ends turn), P1 gets +50 cash.
+    # End-of-turn income: the player ending its turn is paid. After P0 ends turn 0,
+    # P0 has +50 cash and its satellite (3,1) has +25 stockpile; P1 is still at 250,
+    # so both seats act on 250 on their first turn. After P1 ends, P1 has +50 cash.
     e.step(backend.end_turn_action())
     st_p1 = e.canonical_state()
     assert st_p1["current_player"] == 1
     assert st_p1["turn"] == 0
-    assert st_p1["players"][1]["cash"] == 300
+    assert st_p1["players"][0]["cash"] == 300
+    assert st_p1["players"][1]["cash"] == 250
+    assert _port_at(st_p1, (3, 1))["stockpile"] == 25
 
     e.step(backend.end_turn_action())
     st_p0 = e.canonical_state()
     assert st_p0["current_player"] == 0
     assert st_p0["turn"] == 1
     assert st_p0["players"][0]["cash"] == 300
+    assert st_p0["players"][1]["cash"] == 300
     assert _port_at(st_p0, (3, 1))["stockpile"] == 25
 
     # Scenario with merchant, builder, landing to verify load/unload, build port, capture home win

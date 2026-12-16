@@ -529,8 +529,10 @@ impl GameState {
         if self.current_player == 1 {
             self.turn += 1;
         }
-        self.current_player = 1 - self.current_player;
+        // End-of-turn income for the outgoing player, then hand over (mirrors
+        // gameEngine.py; start-of-turn income skipped player 0's first turn).
         self.tick_income(self.current_player);
+        self.current_player = 1 - self.current_player;
     }
 
     fn tick_income(&mut self, player_id: i64) {

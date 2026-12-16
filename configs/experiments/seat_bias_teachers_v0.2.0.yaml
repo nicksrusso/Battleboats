@@ -1,0 +1,24 @@
+# Seat-bias diagnostic: scripted teachers (mirrors + cross) and random mirror, alternating seats.
+name: seat_bias_teachers_v0.2.0
+description: scripted Fog Commander teachers and random vs themselves/each other, 20 games per pairing, 48x24, seeds 950000-950019; end-of-turn income, rust backend
+seeds:
+  games: 950000
+steps:
+  - name: diag
+    cmd: [python, scripts/seat_bias_diag.py,
+          --pairing, ECONOMIC_BOOM:ECONOMIC_BOOM,
+          --pairing, RAIDER_BLITZ:RAIDER_BLITZ,
+          --pairing, WOLFPACK_STEALTH:WOLFPACK_STEALTH,
+          --pairing, CAPITAL_ARMADA:CAPITAL_ARMADA,
+          --pairing, ISLAND_HOPPER:ISLAND_HOPPER,
+          --pairing, BALANCED_ADAPTIVE:BALANCED_ADAPTIVE,
+          --pairing, ECONOMIC_BOOM:BALANCED_ADAPTIVE,
+          --pairing, RAIDER_BLITZ:WOLFPACK_STEALTH,
+          --pairing, CAPITAL_ARMADA:ISLAND_HOPPER,
+          --pairing, ECONOMIC_BOOM:RAIDER_BLITZ,
+          --pairing, BALANCED_ADAPTIVE:CAPITAL_ARMADA,
+          --pairing, WOLFPACK_STEALTH:ISLAND_HOPPER,
+          --pairing, random:random,
+          --games, "20", --seed, "950000", --map, 48x24, --workers, "4", --backend, rust,
+          --output-dir, "{run_dir}/diag"]
+metrics_file: "{run_dir}/diag/summary.json"

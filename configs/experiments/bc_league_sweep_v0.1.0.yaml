@@ -13,7 +13,7 @@ steps:
           --clone, "WOLFPACK_STEALTH={repo}/runs/bc_clones_v0.6.0/WOLFPACK_STEALTH.pt",
           --clone, "CAPITAL_ARMADA={repo}/runs/bc_clones_v0.6.0/CAPITAL_ARMADA.pt",
           --clone, "ISLAND_HOPPER={repo}/runs/bc_clones_v0.6.0/ISLAND_HOPPER.pt",
-          --games, "20", --seed, "950000", --map, 48x24, --workers, "4",
+          --games, "20", --seed, "950000", --map, 48x24, --workers, "4", --backend, python,
           --output-dir, "{run_dir}/sweep"]
     done_if: "{run_dir}/sweep/summary.json"
 metrics_file: "{run_dir}/sweep/summary.json"

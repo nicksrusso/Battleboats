@@ -63,7 +63,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
         rm = resolve_map(job["map"], seed=seed, map_dir=Path(td))
         max_turns = int(rm.recommended_max_turns)
         max_steps = 8000 * max_turns // 80
-        engine = make_engine(rm.path, "python")
+        engine = make_engine(rm.path, job.get("backend", "python"))
         engine.reset(seed=seed)
     engine._refresh_sightings()
     seat_clone = {0: job["seat0"], 1: job["seat1"]}
@@ -159,6 +159,8 @@ def main() -> None:
     ap.add_argument("--games", type=int, default=20, help="games per pairing")
     ap.add_argument("--seed", type=int, default=950000)
     ap.add_argument("--map", default="48x24")
+    ap.add_argument("--backend", choices=("python", "rust", "auto"), default="python",
+                    help="engine backend (the v0.1.0 runs used python)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--output-dir", type=Path, required=True)
     a = ap.parse_args()
@@ -170,7 +172,8 @@ def main() -> None:
         for g in range(a.games):
             s0, s1 = (x, y) if g % 2 == 0 else (y, x)
             jobs.append({"a": x, "b": y, "pair_idx": pi, "seed": a.seed + g, "seat0": s0, "seat1": s1,
-                         "ckpts": ckpts, "map": a.map})
+                         "ckpts": ckpts, "map": a.map,
+                         "backend": a.backend})
     a.output_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     rows: List[Dict[str, Any]] = []
@@ -183,6 +186,7 @@ def main() -> None:
                 print(f"[{len(rows)}/{len(jobs)}] {time.time() - t0:.0f}s", flush=True)
     summary = summarize(rows, names)
     summary["checkpoints"] = ckpts
+    summary["backend"] = a.backend
     summary["games_per_pairing"] = a.games
     summary["wall_sec"] = round(time.time() - t0, 1)
     (a.output_dir / "summary.json").write_text(json.dumps(summary, indent=1))
