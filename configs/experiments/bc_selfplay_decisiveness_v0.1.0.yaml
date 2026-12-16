@@ -1,0 +1,15 @@
+# Decisiveness test: ECONOMIC_BOOM plan-head clone (iter2) self-play, policy vs policy, sampling, 50 games.
+name: bc_selfplay_decisiveness_v0.1.0
+description: BC plan-head iter2 vs itself, 48x24, sampling, seeds 900000-900049, 50 games
+seeds:
+  games: 900000
+steps:
+  - name: selfplay
+    cmd: [python, scripts/bc_selfplay_decisiveness.py,
+          --checkpoint, /home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt,
+          --games, "50",
+          --seed, "900000",
+          --map, 48x24,
+          --workers, "4",
+          --output-dir, "{run_dir}/selfplay"]
+metrics_file: "{run_dir}/selfplay/summary.json"
