@@ -1,0 +1,45 @@
+# WOLFPACK_STEALTH plan-head BC clone: the ECONOMIC_BOOM plan chain (runs/bc_doctrines_v0.6.0/plan/plan_chain.sh) through DAgger iter2,
+# then the standard 100-game eval and 50-game self-play decisiveness. No post-training.
+name: bc_clone_plan_wolfpack_stealth_v0.6.0
+description: WOLFPACK_STEALTH teacher harvest (1200 game-seats, planned_buy), plan-head BC 6 ep, DAgger iter1-2 (210 games, 2 ep), eval100, selfplay50
+seeds:
+  harvest: 800000
+  iter1: 810000
+  iter2: 820000
+  eval: 900000
+steps:
+  - name: harvest
+    cmd: ["python", "scripts/dagger_doctrine_bc.py", "--doctrine", "WOLFPACK_STEALTH", "--checkpoint", "scripted", "--games", "1200", "--beta", "0.0", "--workers", "4", "--seed", "800000", "--game-idx-base", "20000000", "--output-dir", "{run_dir}/harvest", "--opponents", "ECONOMIC_BOOM,RAIDER_BLITZ,WOLFPACK_STEALTH,CAPITAL_ARMADA,ISLAND_HOPPER,BALANCED_ADAPTIVE", "--val-frac", "0.1"]
+    done_if: "{run_dir}/harvest/split.json"
+  - name: train_bc
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{run_dir}/harvest", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_bc", "--max-train-rows", "450000", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "6", "--batch-size", "64", "--lr", "1e-3", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--source-tag", "v0.6.0-bc-WOLFPACK_STEALTH-plan-bc", "--save-dir", "{run_dir}/train_bc"]
+    done_if: "{run_dir}/train_bc/metrics.json"
+    gpu: true
+  - name: rollouts_iter1
+    cmd: ["python", "scripts/dagger_doctrine_bc.py", "--doctrine", "WOLFPACK_STEALTH", "--checkpoint", "{run_dir}/train_bc/best.pt", "--games", "210", "--beta", "0.0", "--workers", "4", "--seed", "810000", "--game-idx-base", "21000000", "--output-dir", "{run_dir}/iter1"]
+    done_if: "{run_dir}/iter1/summary.json"
+  - name: agg_iter1
+    cmd: ["python", "scripts/build_bc_aggregate.py", "--base", "{run_dir}/harvest", "--base-train-games", "400", "--extra", "{run_dir}/iter1", "--out", "{run_dir}/agg_iter1"]
+    done_if: "{run_dir}/agg_iter1/split.json"
+  - name: train_iter1
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{run_dir}/agg_iter1", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_iter1", "--max-train-rows", "0", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "2", "--batch-size", "64", "--lr", "5e-4", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--source-tag", "v0.6.0-bc-WOLFPACK_STEALTH-plan-iter1", "--save-dir", "{run_dir}/train_iter1", "--init-checkpoint", "{run_dir}/train_bc/best.pt", "--start-epoch", "1"]
+    done_if: "{run_dir}/train_iter1/metrics.json"
+    gpu: true
+  - name: rollouts_iter2
+    cmd: ["python", "scripts/dagger_doctrine_bc.py", "--doctrine", "WOLFPACK_STEALTH", "--checkpoint", "{run_dir}/train_iter1/best.pt", "--games", "210", "--beta", "0.0", "--workers", "4", "--seed", "820000", "--game-idx-base", "22000000", "--output-dir", "{run_dir}/iter2"]
+    done_if: "{run_dir}/iter2/summary.json"
+  - name: agg_iter2
+    cmd: ["python", "scripts/build_bc_aggregate.py", "--base", "{run_dir}/harvest", "--base-train-games", "400", "--extra", "{run_dir}/iter1", "{run_dir}/iter2", "--out", "{run_dir}/agg_iter2"]
+    done_if: "{run_dir}/agg_iter2/split.json"
+  - name: train_iter2
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{run_dir}/agg_iter2", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_iter2", "--max-train-rows", "0", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "2", "--batch-size", "64", "--lr", "5e-4", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--source-tag", "v0.6.0-bc-WOLFPACK_STEALTH-plan-iter2", "--save-dir", "{run_dir}/train_iter2", "--init-checkpoint", "{run_dir}/train_iter1/best.pt", "--start-epoch", "1"]
+    done_if: "{run_dir}/train_iter2/metrics.json"
+    gpu: true
+  - name: eval100_iter2
+    cmd: ["python", "scripts/eval_doctrine_bc.py", "--clone", "WOLFPACK_STEALTH={run_dir}/train_iter2/best.pt", "--games", "100", "--buckets", "teacher,others,random", "--map", "48x24", "--seed", "900000", "--workers", "4", "--output-dir", "{run_dir}/eval100_iter2"]
+    done_if: "{run_dir}/eval100_iter2/summary.json"
+  - name: selfplay
+    cmd: ["python", "scripts/bc_selfplay_decisiveness.py", "--checkpoint", "{run_dir}/train_iter2/best.pt", "--games", "50", "--seed", "900000", "--map", "48x24", "--workers", "4", "--output-dir", "{run_dir}/selfplay"]
+    done_if: "{run_dir}/selfplay/summary.json"
+final_checkpoint: "{run_dir}/train_iter2/best.pt"
+metrics_file: "{run_dir}/eval100_iter2/summary.json"

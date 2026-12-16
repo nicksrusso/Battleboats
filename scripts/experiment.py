@@ -30,12 +30,21 @@ Config schema (YAML):
     map: 48x24
     workers: 8
 
+Optional per-step keys:
+  done_if: "{run_dir}/train/metrics.json"   # skip the step when this file exists
+  gpu: true          # hold an exclusive lock on <runs-root>/.gpu.lock while the step runs,
+                     # so parallel experiments never share the GPU (two ROCm training
+                     # processes at once have reset the GPU on Nick's PC)
+--resume RUN_DIR reuses an existing run dir; with done_if, finished steps are skipped.
+
 Placeholders in cmd/paths: {run_dir}, {repo}, {python}, {seeds.<key>}.
 See docs/experiments.md.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import platform
@@ -126,6 +135,27 @@ def make_run_dir(runs_root: Path, name: str) -> Path:
     return run_dir
 
 
+@contextlib.contextmanager
+def gpu_lock(runs_root: Path, enabled: bool, log_path: Path):
+    """Exclusive flock on <runs_root>/.gpu.lock for the duration of a GPU step."""
+    if not enabled:
+        yield
+        return
+    runs_root.mkdir(parents=True, exist_ok=True)
+    with open(runs_root / ".gpu.lock", "a+") as fh:
+        t = time.time()
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        waited = time.time() - t
+        if waited > 1:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a") as log:
+                log.write(f"# waited {waited:.0f}s for the GPU lock\n")
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 def run_step(cmd: List[str], log_path: Path, env: Dict[str, str]) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w") as log:
@@ -208,6 +238,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-wandb", action="store_true",
                     help="do not log this run to Weights & Biases (or set WANDB_MODE=disabled)")
     ap.add_argument("--wandb-project", default=tracking.PROJECT)
+    ap.add_argument("--resume", type=Path, default=None,
+                    help="reuse this existing run dir; steps whose done_if file exists are skipped")
     args = ap.parse_args(argv)
 
     if args.eval_only:
@@ -230,6 +262,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     name = str(cfg["name"])
     if args.dry_run:
         run_dir = args.runs_root / name / "<timestamp>"
+    elif args.resume is not None:
+        run_dir = args.resume.resolve()
+        if not run_dir.is_dir():
+            raise SystemExit(f"--resume: {run_dir} is not a directory")
     else:
         run_dir = make_run_dir(args.runs_root, name)
     ctx = {
@@ -251,6 +287,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest.start_run(run_dir, kind="experiment", config=resolved, run_name=name, repo_root=_ROOT)
     data = manifest.load_manifest(run_dir) or {}
     data.update({
+        "resumed": args.resume is not None,
         "experiment_config": str(cfg_path) if cfg_path else None,
         "seeds": resolved.get("seeds") or {},
         "hardware": hardware_info(),
@@ -291,13 +328,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         if cmd and cmd[0] == "python":
             cmd[0] = sys.executable
         sname = str(step.get("name", f"step{i}"))
+        done_if = step.get("done_if")
+        if done_if and Path(str(done_if)).exists():
+            print(f"[{i}] {sname}: skipped (done_if exists)", flush=True)
+            data = manifest.load_manifest(run_dir) or data
+            data.setdefault("steps", []).append(
+                {"name": sname, "cmd": manifest.command_line(cmd), "exit_code": 0, "skipped": True, "wall_sec": 0.0}
+            )
+            manifest.write_manifest(run_dir, data)
+            continue
         print(f"[{i}] {sname}", flush=True)
+        log_path = run_dir / "steps" / f"{i}_{sname}.log"
         ts = time.time()
-        rc = run_step(cmd, run_dir / "steps" / f"{i}_{sname}.log", env)
+        with gpu_lock(args.runs_root, bool(step.get("gpu")), log_path):
+            tl = time.time()
+            rc = run_step(cmd, log_path, env)
         data = manifest.load_manifest(run_dir) or data
         data.setdefault("steps", []).append(
             {"name": sname, "cmd": manifest.command_line(cmd), "exit_code": rc,
-             "wall_sec": round(time.time() - ts, 1)}
+             "wall_sec": round(time.time() - tl, 1), "lock_wait_sec": round(tl - ts, 1)}
         )
         manifest.write_manifest(run_dir, data)
         tracker.flush_children()
