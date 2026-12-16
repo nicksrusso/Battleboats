@@ -1,0 +1,18 @@
+# Short multi-turn replay from stored purchase positions: v0.6.0 net, to_move vs root leaf perspective,
+# 200 and 800 iterations, 10 turns, MCTS seat vs random.
+name: diag_multiturn_replay_v0.6.0
+description: multi-turn replay, v0.6.0 discounted net, leaf_perspective to_move vs root, 200/800 iterations
+seeds:
+  starts: 0
+steps:
+  - name: replay
+    cmd: [python, scripts/diag_multiturn_replay.py,
+          --positions, /home/nick/Desktop/repos/Battleboats-landing-diag/runs/diag_landing_purchase_v0.1.0/20261215_182818/diag/positions.jsonl,
+          --output-dir, "{run_dir}/replay",
+          --checkpoint, /home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --turn-discount, "0.97",
+          --device, cuda,
+          --workers, "4",
+          --turns, "10",
+          --per-phase, "2"]
+metrics_file: "{run_dir}/replay/summary.json"

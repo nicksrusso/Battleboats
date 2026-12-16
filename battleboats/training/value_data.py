@@ -121,8 +121,35 @@ def _pool_rows(n_rows: int, k_pool: int, rng: np.random.Generator, weights=None)
     return np.sort(rng.choice(n_rows, size=k_pool, replace=False, p=p))
 
 
+def _pool_pairs(step_idx: np.ndarray, seat: np.ndarray, k_pool: int, rng: np.random.Generator, weights=None) -> np.ndarray:
+    """Paired pool: keep BOTH seats' rows of each sampled decision (step_idx).
+
+    ``k_pool`` counts rows as in ``_pool_rows``; ``k_pool // 2`` steps are drawn
+    (weighted by the step's mean row weight). Steps that do not have exactly one
+    row per seat are dropped. Returned indices are sorted, so each pair is
+    adjacent with seat 0 first when the shard stores rows that way.
+    """
+    step_idx = np.asarray(step_idx)
+    seat = np.asarray(seat)
+    order = np.argsort(step_idx, kind="stable")
+    steps, starts = np.unique(step_idx[order], return_index=True)
+    groups = np.split(order, starts[1:])
+    good = [g for g in groups if len(g) == 2 and set(seat[g].tolist()) == {0, 1}]
+    if not good:
+        return np.zeros(0, np.int64)
+    k_steps = k_pool // 2 if k_pool > 0 else 0
+    if 0 < k_steps < len(good):
+        w = None
+        if weights is not None:
+            w = np.array([float(np.mean(np.asarray(weights)[g])) for g in good])
+        pick = _pool_rows(len(good), k_steps, rng, weights=w)
+        good = [good[i] for i in pick]
+    return np.sort(np.concatenate(good)).astype(np.int64)
+
+
 def _extract_game(args) -> Optional[Dict]:
-    path, game_rec, k_pool, base_seed, weight_floor, weight_power = args
+    path, game_rec, k_pool, base_seed, weight_floor, weight_power = args[:6]
+    paired = bool(args[6]) if len(args) > 6 else False
     try:
         with np.load(path, allow_pickle=False) as z:
             rs = z["row_splits"].astype(np.int64)
@@ -130,7 +157,11 @@ def _extract_game(args) -> Optional[Dict]:
             rng = np.random.default_rng([int(base_seed), int(game_rec["game_idx"])])
             turns = max(1, int(game_rec.get("turns", 1)))
             frac = np.clip(z["turn"].astype(np.float64) / turns, 0.0, 1.0)
-            idx = _pool_rows(n, k_pool, rng, weights=position_weight(frac, weight_floor, weight_power))
+            if paired:
+                idx = _pool_pairs(z["step_idx"], z["seat"], k_pool, rng,
+                                  weights=position_weight(frac, weight_floor, weight_power))
+            else:
+                idx = _pool_rows(n, k_pool, rng, weights=position_weight(frac, weight_floor, weight_power))
             tok = z["tokens_data"]
             pieces = [tok[rs[i] : rs[i + 1]] for i in idx]
             lens = np.array([len(p) for p in pieces], dtype=np.int64)
@@ -145,6 +176,10 @@ def _extract_game(args) -> Optional[Dict]:
                 # Game end turn (engine turns); turns_remaining = end_turn - turn.
                 "end_turn": np.full(len(idx), int(game_rec.get("turns", int(z["turn"].max()))), dtype=np.int16),
             }
+            if paired:
+                out["step_idx"] = z["step_idx"][idx].astype(np.int32)
+                out["acting_seat"] = (z["acting_seat"][idx].astype(np.int8) if "acting_seat" in z.files
+                                     else np.full(len(idx), -1, dtype=np.int8))
     except Exception as exc:  # corrupt / partial shard: skip, report
         return {"error": f"{path}: {exc!r}"}
     return out
@@ -162,18 +197,27 @@ def build_value_cache(
     log_every: int = 500,
     weight_floor: float = 1.0,
     weight_power: float = 1.0,
+    paired: bool = False,
 ) -> Dict:
-    """Read every completed shard once and write the memmap cache. Returns cache_meta."""
+    """Read every completed shard once and write the memmap cache. Returns cache_meta.
+
+    ``paired=True`` pools both seats' observations of each sampled decision and
+    stores ``step_idx`` plus ``partner`` (cache row of the other seat's view of
+    the same state, -1 if absent) for the zero-sum consistency loss.
+    """
     harvest_dir, cache_dir = Path(harvest_dir), Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     games = list_harvest_games(harvest_dir)
     if max_games is not None:
         games = games[: int(max_games)]
-    jobs = [(str(harvest_dir / g["path"]), g, k_pool, seed, float(weight_floor), float(weight_power)) for g in games]
+    jobs = [(str(harvest_dir / g["path"]), g, k_pool, seed, float(weight_floor), float(weight_power), bool(paired))
+            for g in games]
 
     tok_path = cache_dir / "tokens.f16.tmp"
     lens_all, glob_all, out_all, ret_all, seat_all, turn_all, frac_all, game_all = ([] for _ in range(8))
     end_all: List = []
+    step_all: List = []
+    acting_all: List = []
     game_recs: List[Dict] = []
     errors: List[str] = []
     n_tok = 0
@@ -217,6 +261,9 @@ def build_value_cache(
             end_all.append(res["end_turn"])
             frac_all.append(np.clip(res["turn"].astype(np.float32) / turns, 0.0, 1.0))
             game_all.append(np.full(len(res["lens"]), gi, dtype=np.int32))
+            if paired:
+                step_all.append(res["step_idx"])
+                acting_all.append(res["acting_seat"])
             if log_every and len(game_recs) % log_every == 0:
                 print(f"[cache] {len(game_recs)}/{len(jobs)} games, {n_tok:,} tokens", flush=True)
 
@@ -238,6 +285,22 @@ def build_value_cache(
         end_turn=cat(end_all, np.int16),
         turns_remaining=np.maximum(cat(end_all, np.int32) - cat(turn_all, np.int32), 0).astype(np.int16),
     )
+    n_pairs = None
+    if paired:
+        step = cat(step_all, np.int32)
+        game = cat(game_all, np.int32)
+        seat = cat(seat_all, np.int8)
+        partner = np.full(len(step), -1, dtype=np.int64)
+        if len(step) > 1:
+            ok = (game[1:] == game[:-1]) & (step[1:] == step[:-1]) & (seat[1:] != seat[:-1])
+            j = np.nonzero(ok)[0]
+            partner[j] = j + 1
+            partner[j + 1] = j
+        n_pairs = int((partner >= 0).sum() // 2)
+        with np.load(cache_dir / "rows.npz") as r0:
+            arrays = {k: r0[k] for k in r0.files}
+        arrays.update(step_idx=step, partner=partner, acting_seat=cat(acting_all, np.int8))
+        np.savez(cache_dir / "rows.npz", **arrays)
     (cache_dir / "games.json").write_text(json.dumps(game_recs))
     split_counts = {s: sum(1 for g in game_recs if g["split"] == s) for s in SPLITS}
     meta = {
@@ -257,6 +320,9 @@ def build_value_cache(
         "errors": errors[:20],
         "n_errors": len(errors),
     }
+    if paired:
+        meta["paired"] = True
+        meta["pairs"] = n_pairs
     (cache_dir / "cache_meta.json").write_text(json.dumps(meta, indent=2))
     return meta
 
@@ -294,6 +360,10 @@ class ValueCache:
             if n_tok
             else np.zeros((0, TOKEN_DIM), np.float16)
         )
+        # Paired caches: row of the other seat's view of the same state (-1 if none).
+        self.partner = r["partner"] if "partner" in r.files else None
+        self.step_idx = r["step_idx"] if "step_idx" in r.files else None
+        self.acting_seat = r["acting_seat"] if "acting_seat" in r.files else None
         self.game_split = np.array([g["split"] for g in self.games])
         self.game_decisive = np.array([g["winner"] is not None for g in self.games], dtype=bool)
 

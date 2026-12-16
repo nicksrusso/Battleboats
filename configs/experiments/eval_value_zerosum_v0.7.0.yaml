@@ -1,0 +1,14 @@
+# Held-out test comparison of value nets v0.6.0 vs v0.7.0 (zero-sum) on the paired both-seat cache.
+name: eval_value_zerosum_v0.7.0
+description: test-split discounted MSE, corr, sign acc, outcome Brier and two-view sum for v0.6.0 vs v0.7.0
+seeds:
+  eval: 0
+steps:
+  - name: eval
+    cmd: [python, scripts/eval_value_zerosum.py,
+          --cache, /home/nick/Desktop/repos/Battleboats/runs/value_harvest_48x24_fc_mixed_72k_v0.5.0/value_cache_k128_paired,
+          --net, v0.6.0=/home/nick/Desktop/repos/Battleboats-mcts/runs/value_net_v0.6.0_discounted/20261215_121736/train/best.pt,
+          --net, v0.7.0=/home/nick/Desktop/repos/Battleboats-persp/runs/value_net_v0.7.0_zerosum/20261215_195759/train/best.pt,
+          --device, cuda,
+          --output-dir, "{run_dir}/eval"]
+metrics_file: "{run_dir}/eval/summary.json"

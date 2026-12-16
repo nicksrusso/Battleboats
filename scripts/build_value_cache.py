@@ -27,6 +27,7 @@ def main(argv=None) -> int:
     ap.add_argument("--k-pool", type=int)
     ap.add_argument("--workers", type=int)
     ap.add_argument("--max-games", type=int)
+    ap.add_argument("--paired", action="store_true", help="pool both seats' views of each sampled decision")
     a = ap.parse_args(argv)
     d = yaml.safe_load(Path(a.config).read_text())["data"]
     t0 = time.time()
@@ -41,6 +42,7 @@ def main(argv=None) -> int:
         max_games=a.max_games,
         weight_floor=float(d.get("sample_weight_floor", 1.0)),
         weight_power=float(d.get("sample_weight_power", 1.0)),
+        paired=bool(a.paired or d.get("paired_views", False)),
     )
     meta["build_seconds"] = round(time.time() - t0, 1)
     print(json.dumps(meta, indent=2))
