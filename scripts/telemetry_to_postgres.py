@@ -18,6 +18,11 @@ Rules (Nick's design):
 * Games failing Nick's CHECK (turns > 1) are skipped, and rows keyed to a game
   that is not in games are skipped with them.
 * Loaded parts are remembered in <dir>/.loaded-<dsn hash>.txt.
+* Elo rows from scripts/league_elo.py (<dir>/../elo/elo_history/part-*.parquet,
+  or <dir>/elo_history/) load into elo_history if that table exists. Only the
+  columns present in both the file and the table are loaded, so an existing
+  elo_history definition decides the columns. Agents are never created here;
+  rows whose (name, tag) is not in agents are skipped.
 """
 
 from __future__ import annotations
@@ -78,6 +83,63 @@ def dsn_hash(dsn: str) -> str:
     return hashlib.sha256(dsn.encode()).hexdigest()[:10]
 
 
+def elo_parts(d: Path) -> List[Path]:
+    for cand in (d.parent / "elo" / "elo_history", d / "elo_history"):
+        if cand.is_dir():
+            return sorted(cand.glob("part-*.parquet"))
+    return []
+
+
+def load_elo(cur, conn, dirs: Sequence[Path], dry_run: bool) -> None:
+    import pyarrow.parquet as pq
+
+    parts = [(d, p) for d in dirs for p in elo_parts(d)]
+    if not parts:
+        return
+    if dry_run:
+        n = sum(pq.read_metadata(p).num_rows for _d, p in parts)
+        print(f"{'elo_history':20s} {n:>10d} rows")
+        return
+    if cur.execute("SELECT to_regclass(%s)", ("elo_history",)).fetchone()[0] is None:
+        conn.commit()
+        print("skip elo_history: table not created (see docs/telemetry/elo_history_proposal.sql)")
+        return
+    tcols = [r[0] for r in cur.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'elo_history' "
+        "AND table_schema = ANY (current_schemas(false)) ORDER BY ordinal_position").fetchall()]
+    conn.commit()
+    for _d, p in parts:
+        rows = pq.read_table(p).to_pylist()
+        if not rows:
+            continue
+        use = [c for c in tcols if c in rows[0] and c != "id"]
+        if not use or "name" not in tcols or "tag" not in tcols:
+            print(f"skip elo_history/{p.name}: no shared columns with (name, tag)")
+            continue
+        league_col = "league_id" in tcols and "league_name" in rows[0]
+        if league_col:
+            use.append("league_id")
+        with conn.transaction():
+            ids: Dict[str, int] = {}
+            if league_col:
+                for name in {r["league_name"] for r in rows}:
+                    got = cur.execute("SELECT id FROM leagues WHERE name = %s", (name,)).fetchone()
+                    if got:
+                        ids[name] = got[0]
+            cur.execute("CREATE TEMP TABLE bb_stage_elo (LIKE elo_history INCLUDING DEFAULTS) ON COMMIT DROP")
+            cols = ", ".join(use)
+            with cur.copy(f"COPY bb_stage_elo ({cols}) FROM STDIN") as cp:
+                for r in rows:
+                    vals = [ids.get(r["league_name"]) if c == "league_id" else r.get(c) for c in use]
+                    if league_col and vals[-1] is None:
+                        continue
+                    cp.write_row(vals)
+            cur.execute(f"INSERT INTO elo_history ({cols}) SELECT {', '.join('s.' + c for c in use)} "
+                        "FROM bb_stage_elo s WHERE EXISTS (SELECT 1 FROM agents a WHERE a.name = s.name AND a.tag = s.tag) "
+                        "ON CONFLICT DO NOTHING")
+            print(f"elo_history/{p.name}: {len(rows)} rows staged, {cur.rowcount} inserted (columns {use})")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dirs", nargs="+", type=Path, help="telemetry dirs (<run_dir>/league/telemetry)")
@@ -95,6 +157,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for t in tot:
             print(f"{t:20s} {tot[t]:>10d} rows")
         print(f"{len(parts)} parts")
+        load_elo(None, None, a.dirs, dry_run=True)
         return 0
     if not a.dsn:
         raise SystemExit(f"no DSN: pass --dsn or set {DSN_ENV}")
@@ -142,6 +205,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 fh.write(p.name + "\n")
             loaded += 1
         print(f"loaded {loaded} parts")
+        load_elo(cur, conn, a.dirs, dry_run=False)
     return 0
 
 
