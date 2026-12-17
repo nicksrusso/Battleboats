@@ -1,0 +1,22 @@
+# Round-robin among the six v0.6.0 plan-head BC clones (DAgger iter2 best.pt), policy vs policy, sampling.
+# 21 pairings incl. mirrors, 60 games each (seats alternate) = 1260 games, seeds 951000-951059 (disjoint from
+# v0.2.0's 950000-950019). Rust backend, end-of-turn income. Sized to bring the clone Elo sd in the league
+# Elo fit (league games + v0.2.0 sweep + this) to about 15.
+# 2 workers while the screen is unlocked, 4 while locked (Cinnamon D-Bus check). CPU inference, no GPU lock.
+name: bc_league_sweep_v0.3.0
+description: 6 BC clones round robin, 21 pairings incl. mirrors, 60 games each (seats alternate), 48x24, seeds 951000-951059; end-of-turn income, rust backend; lock-aware workers 2/4
+seeds:
+  games: 951000
+steps:
+  - name: sweep
+    cmd: [python, scripts/bc_league_sweep.py,
+          --clone, "ECONOMIC_BOOM=/home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt",
+          --clone, "BALANCED_ADAPTIVE=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_balanced_adaptive_v0.6.0/20261216_104200/train_iter2/best.pt",
+          --clone, "RAIDER_BLITZ=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_raider_blitz_v0.6.0/20261216_122241/train_iter2/best.pt",
+          --clone, "WOLFPACK_STEALTH=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_wolfpack_stealth_v0.6.0/20261216_110800/train_iter2/best.pt",
+          --clone, "CAPITAL_ARMADA=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_capital_armada_v0.6.0/20261216_142734/train_iter2/best.pt",
+          --clone, "ISLAND_HOPPER=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_island_hopper_v0.6.0/20261216_133131/train_iter2/best.pt",
+          --games, "60", --seed, "951000", --map, 48x24, --workers, "2", --workers-locked, "4", --backend, rust,
+          --output-dir, "{run_dir}/sweep"]
+    done_if: "{run_dir}/sweep/summary.json"
+metrics_file: "{run_dir}/sweep/summary.json"

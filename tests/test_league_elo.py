@@ -154,3 +154,31 @@ def test_cli_writes_outputs(tmp_path):
     hist = pd.read_csv(out / "elo_history.csv")
     assert set(hist["game_id"]) == {"g8", "g9"}
     assert not hist.duplicated(["league_name", "game_id", "name", "tag"]).any()
+
+
+def test_extra_games_join_fit_but_not_history_key(tmp_path):
+    run = _write_run(tmp_path)
+    sweep = tmp_path / "sweep_run" / "sweep"
+    sweep.mkdir(parents=True)
+    with (sweep / "games.jsonl").open("w") as fh:
+        for k in range(6):
+            fh.write(json.dumps({"a": "BALANCED_ADAPTIVE", "b": "RAIDER_BLITZ", "seed": 950000 + k,
+                                 "seat0": "BALANCED_ADAPTIVE" if k % 2 == 0 else "RAIDER_BLITZ",
+                                 "seat1": "RAIDER_BLITZ" if k % 2 == 0 else "BALANCED_ADAPTIVE",
+                                 "winner_seat": k % 2, "turns": 50}) + "\n")
+    (run / "league" / "telemetry" / "agents").mkdir(parents=True)
+    pd.DataFrame({"name": ["bc_clone_balanced_adaptive", "bc_clone_raider_blitz", "league_x/1"],
+                  "tag": ["v0.6.0-iter2-abc", "v0.6.0-iter2-rb", "u000000"]}).to_parquet(
+        run / "league" / "telemetry" / "agents" / "part-a.parquet")
+    assert le.main([str(run), "--bootstrap", "0", "--extra-games", str(tmp_path / "sweep_run")]) == 0
+    out = run / "league" / "elo"
+    r = pd.read_csv(out / "ratings.csv")
+    rb = r[r["tag"] == "v0.6.0-iter2-rb"].iloc[0]
+    assert rb["extra_games"] == 6
+    g = pd.read_parquet(out / "games_used.parquet")
+    assert (g["kind"] == "extra").sum() == 6
+    eh = pd.read_csv(out / "elo_history.csv")
+    assert list(eh.columns) == ["league_name", "game_id", "name", "tag", "rating"]
+    assert set(eh["game_id"]) == {"g8"}  # a league game the loader writes, never an extra game
+    s = json.loads((out / "summary.json").read_text())
+    assert s["extra_games"] == 6
