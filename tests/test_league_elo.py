@@ -123,12 +123,34 @@ def test_cli_writes_outputs(tmp_path):
     run = _write_run(tmp_path)
     assert le.main([str(run), "--bootstrap", "5"]) == 0
     out = run / "league" / "elo"
-    for f in ("ratings.csv", "ratings.parquet", "learner_curve.csv", "elo.png", "summary.json",
-              "elo_history/part-elo_history.parquet"):
+    for f in ("ratings.csv", "ratings.parquet", "learner_curve.csv", "elo.png", "summary.json", "elo_history.csv"):
         assert (out / f).exists(), f
-    r = pd.read_csv(out / "ratings.csv")
-    assert set(r["tag"]) == {"v0.6.0-iter2-abc", "u000000", "u000001"}
-    eh = pd.read_parquet(out / "elo_history" / "part-elo_history.parquet")
-    assert {"league_name", "name", "tag", "elo", "update_idx", "computed_at"} <= set(eh.columns)
-    s = json.loads((out / "summary.json").read_text())
-    assert s["games_used"] == 6
+    parts = sorted((out / "elo_history").glob("part-*.parquet"))
+    assert len(parts) == 1
+    eh = pd.read_parquet(parts[0])
+    assert list(eh.columns) == ["league_name", "game_id", "name", "tag", "rating"]
+    # keyed to the latest deduped game in the fit (g8); replayed eval copies g3/g4 are excluded
+    assert set(eh["game_id"]) == {"g8"}
+    assert set(eh["tag"]) == {"v0.6.0-iter2-abc", "u000000", "u000001"}
+    assert eh["rating"].notna().all()
+    s_ = json.loads((out / "summary.json").read_text())
+    assert s_["games_used"] == 6
+
+    # rerun with no new games: no duplicate snapshot
+    assert le.main([str(run), "--bootstrap", "0"]) == 0
+    assert len(list((out / "elo_history").glob("part-*.parquet"))) == 1
+
+    # a new game arrives: a second snapshot keyed to it
+    tdir = run / "league" / "telemetry"
+    g = pd.read_parquet(tdir / "games" / "part-a.parquet")
+    st = pd.read_parquet(tdir / "league_game_stats" / "part-a.parquet")
+    g2 = g.iloc[[-1]].assign(id="g9", played_at=pd.Timestamp("2026-12-17T01:30:00", tz="UTC"), seed=2000009)
+    st2 = st.iloc[[-1]].assign(game_id="g9")
+    g2.to_parquet(tdir / "games" / "part-b.parquet")
+    st2.to_parquet(tdir / "league_game_stats" / "part-b.parquet")
+    assert le.main([str(run), "--bootstrap", "0"]) == 0
+    parts = sorted((out / "elo_history").glob("part-*.parquet"))
+    assert len(parts) == 2
+    hist = pd.read_csv(out / "elo_history.csv")
+    assert set(hist["game_id"]) == {"g8", "g9"}
+    assert not hist.duplicated(["league_name", "game_id", "name", "tag"]).any()

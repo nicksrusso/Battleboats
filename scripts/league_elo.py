@@ -4,13 +4,19 @@
     python scripts/league_elo.py RUN_DIR [--bucket N] [--bootstrap 200] [--prior-sd 400]
 
 RUN_DIR is the experiment run dir (runs/<name>/<stamp>) or its league/ dir.
-Outputs go to <run_dir>/league/elo/ and are overwritten on every rerun:
+Outputs go to <run_dir>/league/elo/; all but elo_history/ are overwritten on every rerun:
 
     ratings.csv / ratings.parquet   one row per player (agents name+tag)
     learner_curve.csv               learner Elo per version with CI and x axes
     games_used.parquet              the deduplicated games that entered the fit
     elo.png                         learner Elo vs update, clone lines, CI band
-    elo_history/part-*.parquet      rows shaped for Postgres elo_history
+    elo_history/part-<game>.parquet rows for Nick's Postgres elo_history, one part
+                                    per fit: (league_name, game_id, name, tag,
+                                    rating). game_id is the latest (played_at)
+                                    deduped game in the fit; parts accumulate
+                                    across reruns, and a rerun with no new games
+                                    writes nothing new. The loader turns
+                                    league_name into league_id.
     summary.json                    counts, seat advantage, dedupe report
 
 Players are fixed policies named exactly as the telemetry names them:
@@ -318,27 +324,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
          "turns", "learner_seat", "learner_tag", "opponent_type", "p0_player", "p1_player"]
     ].to_parquet(out / "games_used.parquet", index=False)
 
-    # elo_history rows (proposal columns; see docs/telemetry/elo_history_proposal.sql)
-    now = datetime.now(timezone.utc)
+    # elo_history rows in Nick's schema (league_id, game_id, name, tag, rating);
+    # files carry league_name, which the loader resolves to league_id by name.
+    # One snapshot per fit, keyed to the latest deduped game included in it.
+    last = df.sort_values(["played_at", "id"]).iloc[-1]
+    snap_gid = str(last["id"])
     eh = pd.DataFrame({
         "league_name": run_id,
-        "name": ratings["name"], "tag": ratings["tag"],
-        "kind": ratings["kind"], "update_idx": ratings["update_idx"].astype("Int64"),
-        "games_total": ratings["games_total"].astype("Int64"),
-        "decisions_total": ratings["decisions_total"].astype("Int64"),
-        "elo": ratings["elo"], "elo_sd": ratings["elo_sd"],
-        "elo_low95": ratings["elo_low95"], "elo_high95": ratings["elo_high95"],
-        "games": ratings["games"].astype("int64"),
-        "seat_advantage_elo": seat_elo,
-        "bucket": int(a.bucket),
-        "computed_at": now,
+        "game_id": snap_gid,
+        "name": ratings["name"].astype(str),
+        "tag": ratings["tag"].astype(str),
+        "rating": ratings["elo"].astype(float),
     })
-    (out / "elo_history").mkdir(exist_ok=True)
-    for old in (out / "elo_history").glob("part-*"):
-        old.unlink()
-    eh.to_parquet(out / "elo_history" / "part-elo_history.parquet", index=False)
-    eh.to_csv(out / "elo_history.csv", index=False)
+    eh_dir = out / "elo_history"
+    eh_dir.mkdir(exist_ok=True)
+    for old in eh_dir.glob("part-*"):  # parts from the earlier proposal format
+        try:
+            if "game_id" not in pd.read_parquet(old).columns:
+                old.unlink()
+        except Exception:
+            pass
+    snap_part = eh_dir / f"part-{snap_gid.replace('/', '_')}.parquet"
+    if snap_part.exists():
+        eh_status = f"snapshot for {snap_gid} already recorded; not duplicated"
+    else:
+        tmp = snap_part.with_suffix(".tmp")
+        eh.to_parquet(tmp, index=False)
+        tmp.replace(snap_part)
+        eh_status = f"snapshot for {snap_gid} written"
+    hist = pd.concat([pd.read_parquet(p) for p in sorted(eh_dir.glob("part-*.parquet"))], ignore_index=True)
+    hist.to_csv(out / "elo_history.csv", index=False)
+    print(f"[elo] elo_history: {eh_status} ({len(list(eh_dir.glob('part-*.parquet')))} snapshots)")
 
+    now = datetime.now(timezone.utc)
     plot(out / "elo.png", ratings, curve, run_id, seat_elo)
 
     summary = {
