@@ -9,6 +9,12 @@
 # Stop:   touch RUN_DIR/league/STOP        (saves state, exits within ~1 game)
 # Resume: rm RUN_DIR/league/STOP; setsid nohup scripts/league_driver.sh CONFIG RUNS_ROOT RUN_DIR &
 #
+# Automatic stops (plateau, collapse, health, NaN, repeated game errors) write
+# RUN_DIR/league/STOPPED_REASON and exit 0; the driver treats that file as
+# terminal and does not restart. To resume after an automatic stop:
+#   rm RUN_DIR/league/STOPPED_REASON   (the trainer also clears it on start)
+# and relaunch as above. The best eval checkpoint is kept at RUN_DIR/league/best.pt.
+#
 # Load: --workers-active games run at once while the desktop is unlocked,
 # --workers-idle while it is locked (Cinnamon screensaver GetActive over D-Bus,
 # then logind LockedHint; polled every --lock-poll-sec). Running games are never
@@ -29,6 +35,10 @@ fails=0
 while true; do
   if [ -n "$RUN_DIR" ] && [ -e "$RUN_DIR/league/STOP" ]; then
     log "STOP present in $RUN_DIR; not (re)starting"
+    exit 0
+  fi
+  if [ -n "$RUN_DIR" ] && [ -e "$RUN_DIR/league/STOPPED_REASON" ]; then
+    log "STOPPED_REASON present in $RUN_DIR (automatic stop); not (re)starting. Remove it to resume."
     exit 0
   fi
   start=$(date +%s)
@@ -52,6 +62,9 @@ while true; do
   rc=$?
   log "experiment exited rc=$rc after $(( $(date +%s) - start ))s"
   if [ -n "$RUN_DIR" ] && [ -e "$RUN_DIR/league/STOP" ]; then log "stopped by STOP file"; exit 0; fi
+  if [ -n "$RUN_DIR" ] && [ -e "$RUN_DIR/league/STOPPED_REASON" ]; then
+    log "automatic stop: $(tr -d '\n' < "$RUN_DIR/league/STOPPED_REASON" | cut -c1-300)"; exit 0
+  fi
   if [ "$rc" -eq 0 ]; then log "clean exit"; exit 0; fi
   if [ $(( $(date +%s) - start )) -gt 600 ]; then fails=0; fi
   fails=$((fails + 1))
