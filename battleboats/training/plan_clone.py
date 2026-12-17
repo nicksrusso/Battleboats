@@ -76,6 +76,22 @@ def is_plan_policy(net) -> bool:
     return int(getattr(net, "plan_types", 0) or 0) > 0
 
 
+def plan_choice_logp(net, tokens: torch.Tensor, pad_mask: torch.Tensor, globals_t: torch.Tensor, plan_choice: torch.Tensor):
+    """log pi(plan) and plan entropy for rows that sampled a plan (PPO on plan clones).
+
+    The plan is sampled with plan input "none" (PlanCloneAgent.sample_plan), so the
+    stored plan-conditioned globals get their plan one-hot reset to slot 0 first.
+    Returns (logp (B,), entropy (B,)).
+    """
+    g = globals_t.clone()
+    g[:, -PLAN_SLOTS:] = 0.0
+    g[:, -PLAN_SLOTS] = 1.0
+    _emb, ctx = net.encode(tokens, pad_mask, g)
+    ctx = net._with_skill(ctx, 0, tokens.shape[0])
+    dist = torch.distributions.Categorical(logits=net.plan_logits(ctx))
+    return dist.log_prob(plan_choice), dist.entropy()
+
+
 class PlanMasks:
     """``ActionMasks`` proxy that constrains ``build_ship`` to an affordable plan."""
 

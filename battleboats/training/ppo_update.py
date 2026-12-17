@@ -21,6 +21,7 @@ from typing import Dict, Optional
 import torch
 
 from battleboats.training.ppo_buffer import RolloutBuffer
+from battleboats.training.plan_clone import is_plan_policy, plan_choice_logp
 from battleboats.training.policy import VERB_TO_IDX, PolicyNetwork
 
 
@@ -42,6 +43,9 @@ def ppo_update(
     target_kl: Optional[float] = None,
     dual_clip: Optional[float] = None,
     hull_ent_coef: float = 0.0,
+    anchor: Optional[PolicyNetwork] = None,
+    anchor_coef: float = 0.0,
+    value_only: bool = False,
 ) -> Dict[str, float]:
     """Run K epochs of PPO on the data in ``buffer`` and update ``policy``.
 
@@ -71,6 +75,16 @@ def ppo_update(
             that cap the sample already has zero gradient (clipped for A > 0,
             dual-clipped for A < 0), so the cap only prevents inf/NaN.
             None = plain PPO clip, unchanged.
+        anchor: optional frozen reference policy (e.g. the BC clone a league
+            learner starts from). With anchor_coef > 0 the loss adds
+            anchor_coef * KL(pi || anchor), estimated on the stored actions with
+            the non-negative k3 estimator exp(d) - d - 1, d = log anchor - log pi.
+        anchor_coef: weight on the anchor KL. 0 = off (default).
+        value_only: critic warmup. Only the value loss is used and the value
+            head reads a detached context, so only value-head weights move.
+        Plan clones (policy.plan_types > 0): rows whose batch["plan_choice"] >= 0
+            sampled a buy plan at that decision; log pi(plan) and its entropy are
+            added to the action's, matching the stored behavior log-prob.
         hull_ent_coef: extra entropy bonus on the build_ship (hull) head,
             averaged only over build_ship rows so it is not diluted by
             asset/verb/move entropy. 0 = off (default). The joint ``ent_coef``
@@ -82,10 +96,11 @@ def ppo_update(
     """
 
     policy_losses, value_losses, entropies, hull_ents = [], [], [], []
-    approx_kls, clip_fracs = [], []
+    approx_kls, clip_fracs, anchor_kls, grad_norms = [], [], [], []
     epochs_run = 0
 
     for epoch in range(epochs):
+        epoch_start = len(approx_kls)
         for batch, masks in buffer.iter_minibatches(minibatch_size, device=device):
             logp_new, entropy, value, factors = policy.evaluate_actions(
                 batch["tokens"],
@@ -98,6 +113,21 @@ def ppo_update(
                 globals=batch.get("globals"),
                 return_factors=True,
             )
+            plan_rows = None
+            if is_plan_policy(policy) and "plan_choice" in batch:
+                plan_rows = (batch["plan_choice"] >= 0).nonzero(as_tuple=True)[0]
+                if plan_rows.numel():
+                    plp, pent = plan_choice_logp(
+                        policy,
+                        batch["tokens"][plan_rows],
+                        batch["pad_mask"][plan_rows],
+                        batch["globals"][plan_rows],
+                        batch["plan_choice"][plan_rows],
+                    )
+                    logp_new = logp_new.index_add(0, plan_rows, plp)
+                    entropy = entropy.index_add(0, plan_rows, pent)
+            if value_only:
+                value = policy.value(factors["context"].detach())
             adv = batch["advantage"]
             # Population std (unbiased=False): a size-1 minibatch — which happens
             # when the rollout overflows `rollout_decisions` by a partial game and
@@ -129,9 +159,29 @@ def ppo_update(
                 - ent_coef * entropy_bonus
                 - hull_ent_coef * hull_ent
             )
+            anchor_kl = logp_new.new_zeros(())
+            if anchor is not None and not value_only:
+                with torch.no_grad():
+                    alp = anchor.evaluate_actions(
+                        batch["tokens"], batch["pad_mask"], batch["asset_idx"], batch["verb_idx"],
+                        batch["target_idx"], masks, skill_idx=batch.get("skill_idx"),
+                        globals=batch.get("globals"),
+                    )[0]
+                    if plan_rows is not None and plan_rows.numel():
+                        aplp, _ = plan_choice_logp(
+                            anchor, batch["tokens"][plan_rows], batch["pad_mask"][plan_rows],
+                            batch["globals"][plan_rows], batch["plan_choice"][plan_rows],
+                        )
+                        alp = alp.index_add(0, plan_rows, aplp)
+                d = alp - logp_new
+                anchor_kl = (torch.exp(d) - d - 1.0).mean()
+                if anchor_coef > 0:
+                    loss = loss + anchor_coef * anchor_kl
+            if value_only:
+                loss = vf_coef * value_loss
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
             optimizer.step()
             with torch.no_grad():
                 approx_kl = ((ratio - 1) - log_ratio).mean()
@@ -142,7 +192,13 @@ def ppo_update(
                 hull_ents.append(hull_ent.item())
                 approx_kls.append(approx_kl.item())
                 clip_fracs.append(clip_frac.item())
+                anchor_kls.append(anchor_kl.item())
+                grad_norms.append(float(grad_norm))
         epochs_run += 1
+        # Early stop: the policy has moved far enough from the behavior policy.
+        epoch_kls = approx_kls[epoch_start:]
+        if target_kl is not None and not value_only and epoch_kls and sum(epoch_kls) / len(epoch_kls) > target_kl:
+            break
 
     def _mean(xs):
         return sum(xs) / len(xs) if xs else 0.0
@@ -154,5 +210,7 @@ def ppo_update(
         "hull_entropy": _mean(hull_ents),
         "approx_kl": _mean(approx_kls),
         "clip_frac": _mean(clip_fracs),
+        "anchor_kl": _mean(anchor_kls),
+        "grad_norm": _mean(grad_norms),
         "epochs_run": epochs_run,
     }

@@ -144,6 +144,7 @@ def collate_transitions(
         "advantage": advantage,
         "ret": ret,
         "skill_idx": torch.tensor([int(getattr(tr, "skill_idx", 0)) for tr in transitions]),
+        "plan_choice": torch.tensor([int(getattr(tr, "plan_choice", -1)) for tr in transitions]),
         "globals": torch.stack(
             [
                 tr.globals
