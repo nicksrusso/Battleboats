@@ -12,8 +12,18 @@ Pieces (battleboats/training/league.py, league_play.py):
 * Critic warmup: the first ``--critic-warmup`` updates train only the value head
   (detached context), since the clone's value head was fit to BC returns,
   not to this reward. Then joint PPO.
-* Anchor: ``anchor_coef * KL(pi || clone)``, decayed linearly to 0 over
-  ``--anchor-decay`` updates after the warmup, to keep early updates near the clone.
+* Anchor: ``anchor_coef * KL(pi || anchor)``, decayed linearly over
+  ``--anchor-decay`` updates after the warmup to ``--anchor-floor`` (0 in
+  v0.1.x), to keep updates near the anchor policy. The anchor is ``--anchor``
+  (default: the ``--init`` checkpoint). anchor_kl is computed and logged every
+  PPO update, also once the weight has reached 0.
+* Step size: ``--target-kl`` with ``--kl-stop epoch`` (v0.1.x: checked after
+  each full epoch) or ``--kl-stop minibatch`` (checked before every gradient
+  step over a window of minibatches; see ppo_update).
+* Restart from an earlier run: ``--init`` may be a league snapshot, and
+  ``--seed-snapshot`` adds earlier-run snapshots to the pool on a fresh start
+  (telemetry keeps them under ``--seed-snapshot-agent``). The optimizer starts
+  fresh (league snapshots hold weights only).
 * Opponents: ~50% clones (uniform), ~35% snapshots (PFSP), ~15% latest
   learner; random seats; a snapshot every ``--snapshot-every`` updates, pool
   capped at ``--max-snapshots`` (oldest leaves the pool, the file stays).
@@ -23,6 +33,8 @@ Pieces (battleboats/training/league.py, league_play.py):
   weights current when the game was queued; games more than
   ``--max-staleness`` updates old are dropped. Behavior log-probs are stored, so
   the PPO ratio is against the policy that actually played.
+* Draw rate (train, by opponent kind, and eval) is logged as a health metric
+  only; it is not a stop rule.
 * Eval every ``--eval-every`` updates (and at update 0): the learner vs each clone,
   ``--eval-games`` per clone per seat on fixed seeds, played in the same pool.
 """
@@ -34,6 +46,7 @@ import json
 import multiprocessing as mp
 import os
 import random
+import re
 import shutil
 import statistics
 import sys
@@ -164,7 +177,21 @@ def main(argv=None) -> int:
     ap.add_argument("--draw-reward", type=float, default=-0.15)
     ap.add_argument("--critic-warmup", type=int, default=10, help="value-head-only updates first")
     ap.add_argument("--anchor-coef", type=float, default=0.1)
-    ap.add_argument("--anchor-decay", type=int, default=300, help="updates after warmup to decay the anchor to 0")
+    ap.add_argument("--anchor-decay", type=int, default=300,
+                    help="updates after warmup to decay the anchor weight to --anchor-floor")
+    ap.add_argument("--anchor-floor", type=float, default=0.0,
+                    help="the anchor weight never decays below this (0 = decays to 0, as in v0.1.x)")
+    ap.add_argument("--anchor", default=None, help="checkpoint the anchor KL points at (default: --init)")
+    ap.add_argument("--kl-stop", choices=("epoch", "minibatch"), default="epoch",
+                    help="when --target-kl is checked: after each epoch (v0.1.x) or before each minibatch step")
+    ap.add_argument("--kl-window", type=int, default=8, help="minibatches averaged for --kl-stop minibatch")
+    ap.add_argument("--kl-stop-factor", type=float, default=1.5,
+                    help="--kl-stop minibatch stops once the window mean exceeds this * --target-kl")
+    ap.add_argument("--seed-snapshot", action="append", default=[],
+                    help="snap_uNNNNNN.pt from an earlier run, added to the pool on a fresh start "
+                         "(repeatable, oldest first)")
+    ap.add_argument("--seed-snapshot-agent", default="seed",
+                    help="telemetry agent name of the seeded snapshots (the earlier run's run_id)")
     ap.add_argument("--clone-frac", type=float, default=0.50)
     ap.add_argument("--snapshot-frac", type=float, default=0.35)
     ap.add_argument("--pfsp-power", type=float, default=2.0)
@@ -214,8 +241,18 @@ def main(argv=None) -> int:
     if not is_plan_policy(learner):
         raise SystemExit("--init must be a plan-head clone")
     set_dropout(learner, 0.0)
-    anchor = frozen_copy(learner)
+    anchor_path = str(Path(a.anchor).resolve()) if a.anchor else init_path
+    if anchor_path == init_path:
+        anchor = frozen_copy(learner)
+    else:
+        anchor_net, _ = load_checkpoint(Path(anchor_path), device)
+        if not is_plan_policy(anchor_net):
+            raise SystemExit("--anchor must be a plan-head checkpoint")
+        anchor = frozen_copy(anchor_net)
+        del anchor_net
     set_dropout(anchor, 0.0)
+    print(f"[league] init {init_path}; anchor {anchor_path} (coef {a.anchor_coef} -> floor {a.anchor_floor} "
+          f"over {a.anchor_decay} updates)", flush=True)
     learner.greedy = False
     opt = torch.optim.Adam(learner.parameters(), lr=a.lr)
     pool = OpponentPool(
@@ -239,6 +276,16 @@ def main(argv=None) -> int:
         random.seed(a.seed)
         torch.manual_seed(a.seed)
         (out / "args.json").write_text(json.dumps(vars(a), default=str, indent=1))
+        for sp in a.seed_snapshot:
+            spath = Path(sp).resolve()
+            mt = re.fullmatch(r"snap_u(\d+)\.pt", spath.name)
+            if not spath.is_file() or mt is None:
+                raise SystemExit(f"--seed-snapshot {sp}: not an existing snap_uNNNNNN.pt")
+            su = int(mt.group(1))
+            pool.add_snapshot(f"seed_u{su:06d}", str(spath), su, agent_name=a.seed_snapshot_agent)
+        if a.seed_snapshot:
+            print(f"[league] pool seeded with {len(pool.snapshots)} snapshots from {a.seed_snapshot_agent}: "
+                  + " ".join(s["id"] for s in pool.snapshots), flush=True)
     stop_cfg = StopConfig.from_args(a)
     monitor = StopMonitor(stop_cfg)
     stop_reason: Optional[str] = None
@@ -260,10 +307,27 @@ def main(argv=None) -> int:
     def ltag(v: int) -> str:
         return f"u{int(v):06d}"
 
+    # Snapshot id -> pool entry; kept after an entry leaves the pool, for games still running.
+    snap_meta: Dict[str, Dict[str, Any]] = {s_["id"]: dict(s_) for s_ in pool.snapshots}
+
+    def snap_agent(s_: Dict[str, Any]):
+        return s_.get("agent_name", learner_name), ltag(s_["update"])
+
+    for s_ in pool.snapshots:
+        if "agent_name" in s_:  # seeded from an earlier run
+            an, at = snap_agent(s_)
+            tw.add("agents", {"name": an, "tag": at, "cost_per_action": 0, "created_at": now0})
+            tw.add("league_checkpoints", {"name": an, "tag": at, "league_name": run_id, "kind": "learner",
+                                          "update_idx": s_["update"], "is_snapshot": True,
+                                          "checkpoint_path": s_["path"], "sha256": file_sha256(Path(s_["path"])),
+                                          "created_at": now0})
+
     def agent_of(kind: str, name: str, version: int):
         if kind == CLONE:
             return clone_agent[name]
         if kind == SNAPSHOT:
+            if name in snap_meta:
+                return snap_agent(snap_meta[name])
             return learner_name, ltag(int(name.split("_u")[1]))
         return learner_name, ltag(version)  # latest: the learner's own weights
     learner.train()
@@ -357,7 +421,7 @@ def main(argv=None) -> int:
         if pool.snapshots:
             w = pool.pfsp_weights()
             tot = sum(w)
-            members += [(SNAPSHOT, s_["id"], (learner_name, ltag(s_["update"])), mix[SNAPSHOT] * wi / tot, wi)
+            members += [(SNAPSHOT, s_["id"], snap_agent(s_), mix[SNAPSHOT] * wi / tot, wi)
                         for s_, wi in zip(pool.snapshots, w)]
         members.append((LATEST, LATEST, (learner_name, ltag(u)), mix[LATEST], None))
         for kind, name, (an, at), prob, wi in members:
@@ -413,6 +477,7 @@ def main(argv=None) -> int:
         m["eval/score_mean"] = score(rows)
         m["eval/win_rate"] = sum(r["outcome"] > 0 for r in rows) / max(1, len(rows))
         m["eval/decisive_rate"] = sum(r["winner_seat"] is not None for r in rows) / max(1, len(rows))
+        m["eval/draw_rate"] = sum(r["winner_seat"] is None for r in rows) / max(1, len(rows))  # health metric only
         m["eval/turns_median"] = statistics.median([r["turns"] for r in rows]) if rows else 0
         buys = Counter()
         for r in rows:
@@ -453,8 +518,8 @@ def main(argv=None) -> int:
               f"collapse run {monitor.collapse_run}/{a.collapse_evals}", flush=True)
         if why:
             request_stop(why)
-        print("[league] eval v%d: score %.3f win s0 %.2f s1 %.2f decisive %.2f turns %s landing %.3f | %s" % (
-            v, m["eval/score_mean"], m["eval/win_rate_seat0"], m["eval/win_rate_seat1"], m["eval/decisive_rate"],
+        print("[league] eval v%d: score %.3f win s0 %.2f s1 %.2f draws %.2f turns %s landing %.3f | %s" % (
+            v, m["eval/score_mean"], m["eval/win_rate_seat0"], m["eval/win_rate_seat1"], m["eval/draw_rate"],
             m["eval/turns_median"], m["eval/landing_share"],
             " ".join(f"{n[:4]}={m[f'eval/score/{n}']:.2f}" for n in sorted(clones))), flush=True)
 
@@ -518,7 +583,7 @@ def main(argv=None) -> int:
         u = st["update"]
         value_only = u < a.critic_warmup
         ramp = max(0.0, 1.0 - max(0, u - a.critic_warmup) / max(1, a.anchor_decay))
-        coef = a.anchor_coef * ramp
+        coef = max(a.anchor_floor, a.anchor_coef * ramp)
         t_collect = time.time() - t_upd
         rb = RolloutBuffer()
         rb.transitions = buf
@@ -527,7 +592,8 @@ def main(argv=None) -> int:
             ppo_update, learner, opt, rb, clip_eps=a.clip, vf_coef=a.vf_coef, ent_coef=a.ent_coef,
             epochs=1 if value_only else a.epochs, minibatch_size=min(a.minibatch, len(rb)),
             max_grad_norm=a.max_grad_norm, device=device, target_kl=a.target_kl,
-            anchor=anchor if coef > 0 else None, anchor_coef=coef, value_only=value_only,
+            anchor=anchor, anchor_coef=coef, value_only=value_only,  # anchor_kl is logged even at coef 0
+            kl_stop=a.kl_stop, kl_window=a.kl_window, kl_stop_factor=a.kl_stop_factor,
         )
         return u, value_only, coef, t_collect, time.time(), buf, games
 
@@ -663,6 +729,7 @@ def main(argv=None) -> int:
             if snap_path is not None:
                 sid = f"snap_u{u:06d}"
                 dropped = pool.add_snapshot(sid, str(snap_path), u)
+                snap_meta[sid] = dict(pool.snapshots[-1])
                 print(f"[league] snapshot {sid}" + (f" (pool drops {dropped['id']})" if dropped else ""), flush=True)
             if u % a.checkpoint_every == 0:
                 save_checkpoint(learner, out / "checkpoints" / f"update_{u:06d}.pt", extra={"update": u})
@@ -678,6 +745,9 @@ def main(argv=None) -> int:
             def sc(rs):
                 return sum(1.0 if r["outcome"] > 0 else 0.5 if r["outcome"] == 0 else 0.0 for r in rs) / len(rs) if rs else float("nan")
 
+            def drawn(rs):  # health metric only, not a stop rule
+                return sum(r["winner_seat"] is None for r in rs) / len(rs) if rs else float("nan")
+
             buys = Counter()
             for r in gs:
                 buys.update(r["learner_buys"])
@@ -692,6 +762,11 @@ def main(argv=None) -> int:
                 "train/score_vs_snapshots": sc([r for r in gs if r["opp_kind"] == SNAPSHOT]),
                 "train/score_vs_latest": sc([r for r in gs if r["opp_kind"] == LATEST]),
                 "train/decisive_rate": sum(r["winner_seat"] is not None for r in gs) / max(1, len(gs)),
+                "train/draw_rate": drawn(gs),
+                "train/draw_rate_vs_clones": drawn([r for r in gs if r["opp_kind"] == CLONE]),
+                "train/draw_rate_vs_snapshots": drawn([r for r in gs if r["opp_kind"] == SNAPSHOT]),
+                "train/draw_rate_vs_latest": drawn([r for r in gs if r["opp_kind"] == LATEST]),
+                "ppo/target_kl": a.target_kl,
                 "train/turns_mean": statistics.mean([r["turns"] for r in gs]) if gs else 0,
                 "train/learner_seat1_frac": sum(r["learner_seat"] for r in gs) / max(1, len(gs)),
                 "train/landing_share": buys.get("Landing", 0) / max(1, sum(buys.values())),
@@ -722,7 +797,9 @@ def main(argv=None) -> int:
                 "league_name": run_id, "update_idx": u, "learner_name": learner_name, "learner_tag": ltag(u),
                 "wall_time": utcnow(), "phase": "critic_warmup" if value_only else "ppo",
                 **{k: pm.get(k) for k in ("policy_loss", "value_loss", "entropy", "hull_entropy", "approx_kl",
-                                          "clip_frac", "anchor_kl", "grad_norm", "epochs_run")},
+                                          "clip_frac", "anchor_kl", "grad_norm", "epochs_run", "minibatches_run",
+                                          "approx_kl_first", "approx_kl_last")},
+                "kl_stopped": bool(pm.get("kl_stopped")), "target_kl": a.target_kl, "draw_rate": m["train/draw_rate"],
                 "anchor_coef": coef, "explained_variance": explained_var, "lr": a.lr,
                 "decisions": n_dec, "games": len(gs), "collect_sec": t_collect, "ppo_sec": t_ppo,
                 "update_sec": dt, "games_per_hour": m["throughput/games_per_hour"],
@@ -745,10 +822,12 @@ def main(argv=None) -> int:
                 request_stop(why)
             if tw.due():
                 tw.flush()  # after the state save, so parts never run ahead of the saved state
-            print("[league] u%d %s games=%d dec=%d score=%.3f vsC=%.3f pl=%.4f vl=%.4f ent=%.3f kl=%.4f akl=%.4f clip=%.3f ep=%d ppo=%.0fs upd=%.0fs mem=%.1fG rss=%.1fG" % (
+            print("[league] u%d %s games=%d dec=%d score=%.3f vsC=%.3f pl=%.4f vl=%.4f ent=%.3f kl=%.4f kl0=%.4f kl1=%.4f akl=%.4f acoef=%.3f clip=%.3f ep=%d mb=%d%s draw=%.2f ppo=%.0fs upd=%.0fs mem=%.1fG rss=%.1fG" % (
                 u, "V" if value_only else "P", len(gs), n_dec, m["train/score"], m["train/score_vs_clones"],
-                pm["policy_loss"], pm["value_loss"], pm["entropy"], pm["approx_kl"], pm["anchor_kl"],
-                pm["clip_frac"], pm["epochs_run"], t_ppo, dt, m["sys/mem_available_gb"], m["sys/rss_tree_gb"]), flush=True)
+                pm["policy_loss"], pm["value_loss"], pm["entropy"], pm["approx_kl"], pm["approx_kl_first"],
+                pm["approx_kl_last"], pm["anchor_kl"], coef,
+                pm["clip_frac"], pm["epochs_run"], pm["minibatches_run"], "*" if pm["kl_stopped"] else "",
+                m["train/draw_rate"], t_ppo, dt, m["sys/mem_available_gb"], m["sys/rss_tree_gb"]), flush=True)
     finally:
         if upd_fut is not None:  # only on a crash: let the thread finish before saving
             try:

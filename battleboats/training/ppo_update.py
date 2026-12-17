@@ -46,6 +46,9 @@ def ppo_update(
     anchor: Optional[PolicyNetwork] = None,
     anchor_coef: float = 0.0,
     value_only: bool = False,
+    kl_stop: str = "epoch",
+    kl_window: int = 8,
+    kl_stop_factor: float = 1.5,
 ) -> Dict[str, float]:
     """Run K epochs of PPO on the data in ``buffer`` and update ``policy``.
 
@@ -66,7 +69,19 @@ def ppo_update(
         minibatch_size: rows per gradient step.
         max_grad_norm: global gradient-norm clip.
         device: device the minibatch tensors are collated onto.
-        target_kl: optional early-stop threshold on the per-epoch approx KL.
+        target_kl: optional early-stop threshold on approx KL(behavior || pi).
+            How it is applied depends on ``kl_stop``.
+        kl_stop: "epoch" (default, the original behavior): after each full
+            epoch, stop if that epoch's mean approx KL > target_kl. With large
+            buffers one epoch is hundreds of steps, so the policy can move far
+            past target_kl before the check. "minibatch": before every gradient
+            step, measure approx KL of the current minibatch (pre-step) and stop
+            without stepping once the mean over the last ``kl_window`` minibatches
+            exceeds ``kl_stop_factor * target_kl`` (as in SB3, windowed to damp
+            the noise of small minibatches). Never applies to value_only.
+        kl_window: minibatches in the "minibatch" KL window (the check starts
+            once the window is full).
+        kl_stop_factor: multiplier on target_kl for the "minibatch" check.
         dual_clip: optional dual-clip constant c > 1 (Ye et al. 2020). For
             negative advantages the surrogate is floored at ``c * A``, so a
             sample whose ratio has exploded (an explored hull stored with a
@@ -92,12 +107,22 @@ def ppo_update(
 
     Returns:
         A dict of mean scalar metrics: "policy_loss", "value_loss", "entropy",
-        "hull_entropy", "approx_kl", "clip_frac", and "epochs_run".
+        "hull_entropy", "approx_kl", "clip_frac", "anchor_kl", "grad_norm",
+        "epochs_run", "minibatches_run", "kl_stopped" (1.0 if target_kl ended
+        the update early), "approx_kl_first" / "approx_kl_last" (mean approx KL
+        of the first / last ``kl_window`` minibatches: staleness of the data at
+        the start, and how far the policy moved by the end).
     """
+    if kl_stop not in ("epoch", "minibatch"):
+        raise ValueError(f"kl_stop must be 'epoch' or 'minibatch', not {kl_stop!r}")
 
     policy_losses, value_losses, entropies, hull_ents = [], [], [], []
     approx_kls, clip_fracs, anchor_kls, grad_norms = [], [], [], []
     epochs_run = 0
+    minibatches_run = 0
+    kl_stopped = False
+    mb_kls: list = []  # pre-step approx KL of every minibatch looked at
+    kl_mb = kl_stop == "minibatch" and target_kl is not None and not value_only
 
     for epoch in range(epochs):
         epoch_start = len(approx_kls)
@@ -140,6 +165,13 @@ def ppo_update(
             if dual_clip is not None:
                 log_ratio = log_ratio.clamp(max=LOG_RATIO_MAX)
             ratio = torch.exp(log_ratio)
+            if kl_mb:
+                with torch.no_grad():
+                    mb_kls.append(float(((ratio - 1) - log_ratio).mean()))
+                win = mb_kls[-kl_window:]
+                if len(win) >= kl_window and sum(win) / len(win) > kl_stop_factor * target_kl:
+                    kl_stopped = True
+                    break
             surr1 = ratio * adv
             surr2 = torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * adv
             obj = torch.min(surr1, surr2)
@@ -183,6 +215,7 @@ def ppo_update(
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
             optimizer.step()
+            minibatches_run += 1
             with torch.no_grad():
                 approx_kl = ((ratio - 1) - log_ratio).mean()
                 clip_frac = ((ratio - 1).abs() > clip_eps).float().mean()
@@ -195,9 +228,13 @@ def ppo_update(
                 anchor_kls.append(anchor_kl.item())
                 grad_norms.append(float(grad_norm))
         epochs_run += 1
+        if kl_stopped:
+            break
         # Early stop: the policy has moved far enough from the behavior policy.
         epoch_kls = approx_kls[epoch_start:]
-        if target_kl is not None and not value_only and epoch_kls and sum(epoch_kls) / len(epoch_kls) > target_kl:
+        if (kl_stop == "epoch" and target_kl is not None and not value_only and epoch_kls
+                and sum(epoch_kls) / len(epoch_kls) > target_kl):
+            kl_stopped = True
             break
 
     def _mean(xs):
@@ -213,4 +250,8 @@ def ppo_update(
         "anchor_kl": _mean(anchor_kls),
         "grad_norm": _mean(grad_norms),
         "epochs_run": epochs_run,
+        "minibatches_run": minibatches_run,
+        "kl_stopped": float(kl_stopped),
+        "approx_kl_first": _mean((mb_kls or approx_kls)[:kl_window]),
+        "approx_kl_last": _mean((mb_kls or approx_kls)[-kl_window:]),
     }
