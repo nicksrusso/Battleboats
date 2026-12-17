@@ -114,6 +114,12 @@ CREATE TABLE league_updates (
     gpu_reserved_gb double precision,
     worker_cap integer,
     screen_locked boolean,
+    minibatches_run integer,
+    kl_stopped boolean,
+    target_kl double precision,
+    approx_kl_first double precision,
+    approx_kl_last double precision,
+    draw_rate double precision,
     PRIMARY KEY (league_id, update_idx),
     FOREIGN KEY (learner_name, learner_tag) REFERENCES agents(name, tag)
 );

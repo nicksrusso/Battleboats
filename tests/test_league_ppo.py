@@ -112,3 +112,49 @@ def test_pack_unpack_roundtrip(recorded):
     for k in m1._target_masks:
         assert torch.equal(m1._target_masks[k], m2._target_masks[k]), k
     assert unpack_transitions(pack_transitions([])) == []
+
+
+def test_anchor_kl_is_reported_at_zero_coef(recorded):
+    net, traj = recorded
+    pol = copy.deepcopy(net)
+    rb = RolloutBuffer()
+    rb.add(traj)
+    opt = torch.optim.SGD(pol.parameters(), lr=0.0)
+    m = ppo_update(pol, opt, rb, epochs=1, minibatch_size=len(traj), anchor=_net(seed=3), anchor_coef=0.0)
+    assert m["anchor_kl"] > 0.01
+
+
+def _moving_update(recorded, **kw):
+    net, traj = recorded
+    pol = copy.deepcopy(net)
+    rb = RolloutBuffer()
+    rb.add(traj)
+    opt = torch.optim.Adam(pol.parameters(), lr=3e-3)
+    torch.manual_seed(0)
+    return ppo_update(pol, opt, rb, epochs=4, minibatch_size=16, **kw), len(traj)
+
+
+def test_minibatch_kl_stop_stops_before_the_epoch_ends(recorded):
+    m, n = _moving_update(recorded, target_kl=1e-4, kl_stop="minibatch", kl_window=2, kl_stop_factor=1.5)
+    per_epoch = -(-n // 16)
+    assert m["kl_stopped"] == 1.0
+    assert 1 <= m["minibatches_run"] < per_epoch
+    assert m["epochs_run"] == 1
+    assert m["approx_kl_last"] > 1.5e-4
+
+
+def test_epoch_kl_stop_is_the_default_and_checks_whole_epochs(recorded):
+    m, n = _moving_update(recorded, target_kl=1e-4)
+    per_epoch = -(-n // 16)
+    assert m["kl_stopped"] == 1.0
+    assert m["epochs_run"] == 1 and m["minibatches_run"] == per_epoch
+
+
+def test_no_target_kl_runs_every_epoch(recorded):
+    m, n = _moving_update(recorded, target_kl=None, kl_stop="minibatch")
+    assert m["kl_stopped"] == 0.0 and m["epochs_run"] == 4 and m["minibatches_run"] == 4 * (-(-n // 16))
+
+
+def test_bad_kl_stop_mode_raises(recorded):
+    with pytest.raises(ValueError):
+        _moving_update(recorded, target_kl=0.01, kl_stop="update")

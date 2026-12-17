@@ -1,0 +1,22 @@
+# Pick the restart point for league_ba_v0.2.0: league_ba_v0.1.x snapshots u275 / u300 / u325
+# vs the six v0.6.0 plan clones, 10 games per clone per seat each (120), on fresh seeds
+# (980000+, not the league's 970000 eval seeds the u300 peak was selected on).
+name: league_snapshot_eval_v0.1.0
+description: league_ba_v0.1.x (run 20261216_190905) snapshots u275/u300/u325 vs 6 clones x 2 seats x 10 games, seeds 980000+
+seeds:
+  eval: 980000
+steps:
+  - name: eval
+    cmd: [python, scripts/league_eval.py, --out, "{run_dir}/eval",
+          --learner, "u275=/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000275.pt",
+          --learner, "u300=/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000300.pt",
+          --learner, "u325=/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000325.pt",
+          --clone, "ECONOMIC_BOOM=/home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt",
+          --clone, "BALANCED_ADAPTIVE=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_balanced_adaptive_v0.6.0/20261216_104200/train_iter2/best.pt",
+          --clone, "RAIDER_BLITZ=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_raider_blitz_v0.6.0/20261216_122241/train_iter2/best.pt",
+          --clone, "WOLFPACK_STEALTH=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_wolfpack_stealth_v0.6.0/20261216_110800/train_iter2/best.pt",
+          --clone, "CAPITAL_ARMADA=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_capital_armada_v0.6.0/20261216_142734/train_iter2/best.pt",
+          --clone, "ISLAND_HOPPER=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_island_hopper_v0.6.0/20261216_133131/train_iter2/best.pt",
+          --games, "10", --eval-seed, "{seeds.eval}", --map, 48x24, --backend, rust, --draw-reward, "-0.15",
+          --workers-active, "2", --workers-idle, "6", --lock-poll-sec, "20"]
+metrics_file: "{run_dir}/eval/summary.json"

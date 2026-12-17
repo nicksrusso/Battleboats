@@ -159,3 +159,15 @@ def test_gae_turns_matches_td_with_lambda_zero():
     assert tr[0].advantage == pytest.approx(0.9 * 0.5 - 0.2)
     for t in tr:
         assert t.ret == pytest.approx(t.advantage + t.value)
+
+
+def test_seeded_snapshot_keeps_its_agent_name_through_state_dict():
+    from battleboats.training.league import LeagueConfig, OpponentPool
+    pool = OpponentPool({"A": "/a.pt"}, LeagueConfig(max_snapshots=2))
+    pool.add_snapshot("seed_u000300", "/old/snap_u000300.pt", 300, agent_name="league_ba_v0.1.0/x")
+    pool.add_snapshot("snap_u000025", "/new/snap_u000025.pt", 25)
+    p2 = OpponentPool({"A": "/a.pt"}, LeagueConfig(max_snapshots=2))
+    p2.load_state_dict(pool.state_dict())
+    assert p2.snapshots[0]["agent_name"] == "league_ba_v0.1.0/x" and "agent_name" not in p2.snapshots[1]
+    dropped = p2.add_snapshot("snap_u000050", "/new/snap_u000050.pt", 50)
+    assert dropped["id"] == "seed_u000300"  # seeds are the oldest and leave the pool first

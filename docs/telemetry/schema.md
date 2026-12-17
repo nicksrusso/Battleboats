@@ -143,7 +143,7 @@ One row per PPO update; learner_tag is the version the update produced. Key: (le
 | hull_entropy | double precision |  |
 | approx_kl | double precision | vs behavior policy |
 | clip_frac | double precision |  |
-| anchor_kl | double precision | KL(pi || BC clone), k3 estimate |
+| anchor_kl | double precision | KL(pi || anchor), k3 estimate; logged also at anchor_coef 0 |
 | anchor_coef | double precision |  |
 | explained_variance | double precision | 1 - Var(ret - V_old) / Var(ret) |
 | lr | double precision |  |
@@ -176,6 +176,12 @@ One row per PPO update; learner_tag is the version the update produced. Key: (le
 | gpu_reserved_gb | double precision |  |
 | worker_cap | integer | concurrent-game cap at the update (screen lock) |
 | screen_locked | boolean | desktop locked at the update |
+| minibatches_run | integer | gradient steps taken |
+| kl_stopped | boolean | target_kl ended the update early |
+| target_kl | double precision |  |
+| approx_kl_first | double precision | approx KL over the first kl_window minibatches (data staleness) |
+| approx_kl_last | double precision | approx KL over the last kl_window minibatches |
+| draw_rate | double precision | train games drawn (health metric, not a stop rule) |
 
 ### league_pfsp (proposed: Postgres table league_pfsp)
 

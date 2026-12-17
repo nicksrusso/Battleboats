@@ -56,10 +56,13 @@ class StopMonitor:
     high_kl_run: int = 0
     high_anchor_run: int = 0
     evals_seen: List[int] = field(default_factory=list)
+    improved: bool = False
 
     def on_eval(self, update: int, score: float) -> Optional[str]:
         """Feed one completed eval. Returns a stop reason or None.
-        Sets ``improved`` on self: True if this eval became the new best."""
+        Sets ``improved`` on self: True if this eval became the new best (also when
+        it beat the best by less than ``plateau_min_delta``: the best and best.pt move,
+        but plateau patience is not reset)."""
         c = self.cfg
         self.evals_seen.append(update)
         self.improved = False
@@ -74,7 +77,9 @@ class StopMonitor:
             self.improved = True
             return None
         if score > self.best_score:  # higher, but not by more than min delta
+            # The best moves (best.pt must follow it), but patience is not reset.
             self.best_score, self.best_update = score, update
+            self.improved = True
         self.since_best += 1
         if c.collapse_drop > 0 and c.collapse_evals > 0:
             if score <= self.best_score - c.collapse_drop:

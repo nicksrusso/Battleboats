@@ -66,11 +66,18 @@ class OpponentPool:
             raise ValueError("the pool needs at least one clone")
 
     # ---- snapshots -------------------------------------------------------
-    def add_snapshot(self, snap_id: str, path: str, update: int) -> Optional[Dict[str, Any]]:
-        """Add a snapshot; returns the dropped (oldest) entry when over the cap."""
+    def add_snapshot(self, snap_id: str, path: str, update: int,
+                     agent_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Add a snapshot; returns the dropped (oldest) entry when over the cap.
+
+        ``agent_name`` is the telemetry agent the snapshot belongs to when it is
+        not this run's learner (a snapshot seeded from an earlier run)."""
         if any(s["id"] == snap_id for s in self.snapshots):
             raise ValueError(f"duplicate snapshot id {snap_id}")
-        self.snapshots.append({"id": snap_id, "path": str(path), "update": int(update)})
+        entry: Dict[str, Any] = {"id": snap_id, "path": str(path), "update": int(update)}
+        if agent_name is not None:
+            entry["agent_name"] = str(agent_name)
+        self.snapshots.append(entry)
         if len(self.snapshots) > self.cfg.max_snapshots:
             dropped = self.snapshots.pop(0)
             self.results.pop(self.key(SNAPSHOT, dropped["id"]), None)
