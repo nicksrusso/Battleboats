@@ -1,0 +1,56 @@
+# v0.2.0 = league_ba_v0.1.1 restarted from its u300 snapshot (the eval peak; v1.0.0), with fixes for the
+# u311+ collapse (anchor weight hit 0, then oversized PPO steps):
+#  * anchor = the --init snapshot (u300): coef 0.1 decaying over 300 updates to a permanent floor of 0.02
+#    (v0.1.x decayed to 0 and anchored to the BA clone); anchor_kl is logged every update.
+#  * smaller steps: lr 5e-5 -> 2.5e-5, target_kl 0.03 -> 0.015 checked before every minibatch step over a
+#    window of 8 minibatches (stop at 1.5 x target), not after each 500-step epoch.
+#  * best.pt now follows every new best eval (v0.1.x left it at u150).
+#  * no critic warmup: the snapshot's value head is already trained on this reward.
+#  * pool seeded with v0.1.x snapshots u025-u300 (the pool it had at u300); PFSP stats and Adam start fresh.
+# Unchanged: 50% clones / 35% PFSP snapshots / 15% latest, random seats, +1/-1/-0.15 (draw rate is a health
+# metric only), snapshots every 25 (cap 20), eval every 50 (6 clones x 2 seats x 10), 64000 decisions/update,
+# minibatch 128, 3 epochs, stopping rules. Stop: touch <run_dir>/league/STOP; run with scripts/league_driver.sh.
+name: league_ba_v0.2.0
+description: league from league_ba_v0.1.x u000300 (anchor=u000300, floor 0.02), lr 2.5e-5, target_kl 0.015 per-minibatch; 50/35/15 mix; +1/-1/-0.15; 48x24 rust; eval vs 6 clones x 2 seats x 10
+seeds:
+  train: 0
+  eval: 970000
+steps:
+  - name: league
+    gpu: true
+    cmd: [python, scripts/train_league.py,
+          --init, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000300.pt",
+          --clone, "ECONOMIC_BOOM=/home/nick/Desktop/repos/Battleboats/runs/bc_doctrines_v0.6.0/plan/train_iter2/best.pt",
+          --clone, "BALANCED_ADAPTIVE=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_balanced_adaptive_v0.6.0/20261216_104200/train_iter2/best.pt",
+          --clone, "RAIDER_BLITZ=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_raider_blitz_v0.6.0/20261216_122241/train_iter2/best.pt",
+          --clone, "WOLFPACK_STEALTH=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_wolfpack_stealth_v0.6.0/20261216_110800/train_iter2/best.pt",
+          --clone, "CAPITAL_ARMADA=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_capital_armada_v0.6.0/20261216_142734/train_iter2/best.pt",
+          --clone, "ISLAND_HOPPER=/home/nick/Desktop/repos/Battleboats-bcall/runs/bc_clone_plan_island_hopper_v0.6.0/20261216_133131/train_iter2/best.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000025.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000050.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000075.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000100.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000125.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000150.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000175.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000200.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000225.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000250.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000275.pt",
+          --seed-snapshot, "/home/nick/Desktop/repos/Battleboats/runs/league_ba_v0.1.0/20261216_190905/league/snapshots/snap_u000300.pt",
+          --seed-snapshot-agent, "league_ba_v0.1.0/20261216_190905",
+          --save-dir, "{run_dir}/league",
+          --map, 48x24, --backend, rust, --device, cuda,
+          --workers-active, "2", --workers-idle, "12", --lock-poll-sec, "20",
+          --plateau-min-delta, "0.02", --plateau-patience, "6", --collapse-drop, "0.10", --collapse-evals, "2",
+          --entropy-floor, "1.0", --kl-max, "0.10", --anchor-kl-max, "1.0", --health-patience, "5",
+          --decisions-per-update, "64000", --minibatch, "128", --epochs, "3",
+          --lr, "2.5e-5", --clip, "0.2", --vf-coef, "0.5", --ent-coef, "0.003",
+          --target-kl, "0.015", --kl-stop, minibatch, --kl-window, "8", --kl-stop-factor, "1.5",
+          --gamma, "0.99", --lam, "0.95", --draw-reward, "-0.15",
+          --critic-warmup, "0", --anchor-coef, "0.1", --anchor-decay, "300", --anchor-floor, "0.02",
+          --clone-frac, "0.5", --snapshot-frac, "0.35", --pfsp-power, "2",
+          --snapshot-every, "25", --max-snapshots, "20", --max-staleness, "3",
+          --eval-every, "50", --eval-games, "10", --eval-seed, "{seeds.eval}",
+          --min-avail-gb, "5", --seed, "{seeds.train}"]
+metrics_file: "{run_dir}/league/metrics.json"
