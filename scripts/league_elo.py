@@ -112,6 +112,56 @@ def load_games(ldir: Path) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     return df, report
 
 
+def _sweep_games_file(path: Path) -> Path:
+    path = Path(path)
+    if path.is_file():
+        return path
+    for cand in (path / "games.jsonl", path / "sweep" / "games.jsonl"):
+        if cand.is_file():
+            return cand
+    hits = sorted(path.glob("*/sweep/games.jsonl"))  # experiment dir: <name>/<stamp>/sweep
+    if hits:
+        return hits[-1]
+    raise SystemExit(f"no sweep games.jsonl under {path}")
+
+
+def load_extra_games(paths: Sequence[Path], agents: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Clone-vs-clone games from bc_league_sweep outputs, mapped onto the league's
+    clone agents(name, tag) by doctrine. These games are not in the games table,
+    so they only enter the fit, never the elo_history game_id key."""
+    clones = agents[agents["name"].astype(str).str.startswith(CLONE_PREFIX)].drop_duplicates("name")
+    by_doc = {str(n)[len(CLONE_PREFIX):].upper(): (str(n), str(t)) for n, t in zip(clones["name"], clones["tag"])}
+    rows, rep = [], {"extra_sources": [], "extra_games": 0, "extra_dropped": 0}
+    seen = set()
+    for src in paths:
+        f = _sweep_games_file(src)
+        n_src = 0
+        with f.open() as fh:
+            for k, line in enumerate(fh):
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                s0, s1 = str(r["seat0"]).upper(), str(r["seat1"]).upper()
+                if s0 not in by_doc or s1 not in by_doc or int(r.get("turns", 0)) <= 1:
+                    rep["extra_dropped"] += 1
+                    continue
+                key = (str(f), r.get("a"), r.get("b"), r.get("seed"), s0, s1)
+                if key in seen:
+                    rep["extra_dropped"] += 1
+                    continue
+                seen.add(key)
+                rows.append({
+                    "id": f"extra:{f.parent.parent.name}/{f.parent.name}:{k}", "kind": "extra",
+                    "p0_name": by_doc[s0][0], "p0_tag": by_doc[s0][1],
+                    "p1_name": by_doc[s1][0], "p1_tag": by_doc[s1][1],
+                    "winner_seat": r.get("winner_seat"), "turns": r.get("turns"), "seed": r.get("seed"),
+                })
+                n_src += 1
+        rep["extra_sources"].append({"path": str(f), "games": n_src})
+    rep["extra_games"] = len(rows)
+    return pd.DataFrame(rows), rep
+
+
 def learner_update(tag: str) -> Optional[int]:
     tag = str(tag)
     if tag.startswith("snap_u"):
@@ -231,6 +281,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-seat", action="store_true", help="fit without the seat-advantage term")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--extra-games", type=Path, action="append", default=[],
+                    help="clone-vs-clone sweep to add to the fit (repeatable): a bc_league_sweep "
+                         "games.jsonl, its sweep/ dir, a run dir, or an experiment dir")
     a = ap.parse_args(argv)
 
     ldir = league_dir(a.run_dir)
@@ -245,13 +298,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ck = ck.drop_duplicates(["name", "tag"], keep="last")
         snaps = {(r.name, r.tag) for r in ck.itertuples() if bool(r.is_snapshot)}
 
-    p0 = [bucket_tag(t, n, a.bucket, run_id) for n, t in zip(df["p0_name"], df["p0_tag"])]
-    p1 = [bucket_tag(t, n, a.bucket, run_id) for n, t in zip(df["p1_name"], df["p1_tag"])]
+    fit_df = df
+    if a.extra_games:
+        extra, erep = load_extra_games(a.extra_games, read_table(ldir / "telemetry", "agents"))
+        report.update(erep)
+        if len(extra):
+            fit_df = pd.concat([df, extra], ignore_index=True)
+    p0 = [bucket_tag(t, n, a.bucket, run_id) for n, t in zip(fit_df["p0_name"], fit_df["p0_tag"])]
+    p1 = [bucket_tag(t, n, a.bucket, run_id) for n, t in zip(fit_df["p1_name"], fit_df["p1_tag"])]
     players = sorted(set(p0) | set(p1), key=lambda k: (not k[0].startswith(CLONE_PREFIX), k[0], k[1]))
     idx = {k: i for i, k in enumerate(players)}
     i0 = np.array([idx[k] for k in p0])
     i1 = np.array([idx[k] for k in p1])
-    ws = df["winner_seat"].to_numpy(dtype=float)
+    ws = pd.to_numeric(fit_df["winner_seat"], errors="coerce").to_numpy(dtype=float)
     y0 = np.where(np.isnan(ws), 0.5, np.where(ws == 0, 1.0, 0.0))
 
     theta, cov = fit(i0, i1, y0, len(players), a.prior_sd, seat=not a.no_seat)
@@ -286,9 +345,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     np.add.at(score, i0, y0)
     np.add.at(score, i1, 1 - y0)
     n_eval = np.zeros(len(players), int)
-    evm = (df["kind"] == "eval").to_numpy()
+    evm = (fit_df["kind"] == "eval").to_numpy()
     np.add.at(n_eval, i0[evm], 1)
     np.add.at(n_eval, i1[evm], 1)
+    xm = (fit_df["kind"] == "extra").to_numpy()
+    n_extra = np.zeros(len(players), int)
+    np.add.at(n_extra, i0[xm], 1)
+    np.add.at(n_extra, i1[xm], 1)
 
     axes = training_axes(ldir, df)
     rows = []
@@ -311,6 +374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "elo_low95": float(elo[i] - 1.96 * sd[i]), "elo_high95": float(elo[i] + 1.96 * sd[i]),
             "boot_low95": float(boot_lo[i]), "boot_high95": float(boot_hi[i]),
             "games": int(n_games[i]), "eval_games": int(n_eval[i]),
+            "extra_games": int(n_extra[i]),
             "score": float(score[i] / n_games[i]) if n_games[i] else None,
         })
     ratings = pd.DataFrame(rows)
@@ -319,7 +383,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     curve = ratings[ratings["kind"] != "clone"].sort_values("update_idx")
     curve.to_csv(out / "learner_curve.csv", index=False)
-    df.assign(p0_player=[f"{n}|{t}" for n, t in p0], p1_player=[f"{n}|{t}" for n, t in p1])[
+    fit_df.assign(p0_player=[f"{n}|{t}" for n, t in p0], p1_player=[f"{n}|{t}" for n, t in p1])[
         ["id", "played_at", "kind", "seed", "p0_name", "p0_tag", "p1_name", "p1_tag", "winner_seat",
          "turns", "learner_seat", "learner_tag", "opponent_type", "p0_player", "p1_player"]
     ].to_parquet(out / "games_used.parquet", index=False)

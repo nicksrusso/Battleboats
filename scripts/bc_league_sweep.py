@@ -163,6 +163,10 @@ def main() -> None:
                     help="engine backend (the v0.1.0 runs used python)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--output-dir", type=Path, required=True)
+    ap.add_argument("--workers-locked", type=int, default=0,
+                    help="if > 0, run --workers games at once while the screen is unlocked and this many "
+                         "while it is locked (same Cinnamon/GNOME D-Bus check as the league); 0 = fixed --workers")
+    ap.add_argument("--lock-poll-sec", type=float, default=20.0)
     a = ap.parse_args()
     ckpts = dict(c.split("=", 1) for c in a.clone)
     names = list(ckpts)
@@ -177,16 +181,54 @@ def main() -> None:
     a.output_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     rows: List[Dict[str, Any]] = []
-    with open(a.output_dir / "games.jsonl", "w") as fh, ProcessPoolExecutor(max_workers=a.workers) as pool:
-        for r in pool.map(play, jobs, chunksize=2):
-            rows.append(r)
-            fh.write(json.dumps(r) + "\n")
-            fh.flush()
-            if len(rows) % 20 == 0:
-                print(f"[{len(rows)}/{len(jobs)}] {time.time() - t0:.0f}s", flush=True)
+    with open(a.output_dir / "games.jsonl", "w") as fh:
+        if a.workers_locked <= 0:
+            with ProcessPoolExecutor(max_workers=a.workers) as pool:
+                for r in pool.map(play, jobs, chunksize=2):
+                    rows.append(r)
+                    fh.write(json.dumps(r) + "\n")
+                    fh.flush()
+                    if len(rows) % 20 == 0:
+                        print(f"[{len(rows)}/{len(jobs)}] {time.time() - t0:.0f}s", flush=True)
+        else:
+            from concurrent.futures import FIRST_COMPLETED, wait
+            from battleboats.training.desktop_lock import LockMonitor
+
+            lock = LockMonitor()
+            locked, src = lock.poll()
+            cap = a.workers_locked if locked else a.workers
+            print(f"[sweep] screen {'locked' if locked else 'unlocked'} ({src}); worker cap {cap}", flush=True)
+            t_lock = time.time()
+            pending = list(jobs)
+            in_flight: Dict[Any, Dict[str, Any]] = {}
+            with ProcessPoolExecutor(max_workers=max(a.workers, a.workers_locked)) as pool:
+                while pending or in_flight:
+                    if time.time() - t_lock >= a.lock_poll_sec:
+                        t_lock = time.time()
+                        now_locked, src = lock.poll()
+                        if now_locked != locked:
+                            locked = now_locked
+                            cap = a.workers_locked if locked else a.workers
+                            print(f"[sweep] screen {'locked' if locked else 'unlocked'} ({src}); worker cap {cap} "
+                                  f"({len(in_flight)} running)", flush=True)
+                    while pending and len(in_flight) < cap:
+                        j = pending.pop(0)
+                        in_flight[pool.submit(play, j)] = j
+                    done, _ = wait(list(in_flight), timeout=a.lock_poll_sec, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        in_flight.pop(fut)
+                        r = fut.result()
+                        rows.append(r)
+                        fh.write(json.dumps(r) + "\n")
+                        fh.flush()
+                        if len(rows) % 20 == 0:
+                            print(f"[{len(rows)}/{len(jobs)}] {time.time() - t0:.0f}s cap={cap}", flush=True)
     summary = summarize(rows, names)
     summary["checkpoints"] = ckpts
     summary["backend"] = a.backend
+    summary["workers"] = a.workers
+    summary["workers_locked"] = a.workers_locked
+    summary["seed"] = a.seed
     summary["games_per_pairing"] = a.games
     summary["wall_sec"] = round(time.time() - t0, 1)
     (a.output_dir / "summary.json").write_text(json.dumps(summary, indent=1))
