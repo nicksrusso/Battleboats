@@ -20,9 +20,9 @@ Rules (Nick's design):
 * Loaded parts are remembered in <dir>/.loaded-<dsn hash>.txt.
 * Elo rows from scripts/league_elo.py (<dir>/../elo/elo_history/part-*.parquet,
   or <dir>/elo_history/) load into elo_history if that table exists. Only the
-  columns present in both the file and the table are loaded, so an existing
-  elo_history definition decides the columns. Agents are never created here;
-  rows whose (name, tag) is not in agents are skipped.
+  columns are Nick's: league_id, game_id, name, tag, rating; league_name in the
+  file becomes league_id by league name. Rows whose (name, tag) is not in
+  agents, or whose game_id is not in games, are skipped.
 """
 
 from __future__ import annotations
@@ -91,6 +91,8 @@ def elo_parts(d: Path) -> List[Path]:
 
 
 def load_elo(cur, conn, dirs: Sequence[Path], dry_run: bool) -> None:
+    """Load elo_history rows (league_name, game_id, name, tag, rating) into Nick's
+    elo_history (league_id, game_id, name, tag, rating), if that table exists."""
     import pyarrow.parquet as pq
 
     parts = [(d, p) for d in dirs for p in elo_parts(d)]
@@ -104,40 +106,30 @@ def load_elo(cur, conn, dirs: Sequence[Path], dry_run: bool) -> None:
         conn.commit()
         print("skip elo_history: table not created (see docs/telemetry/elo_history_proposal.sql)")
         return
-    tcols = [r[0] for r in cur.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_name = 'elo_history' "
-        "AND table_schema = ANY (current_schemas(false)) ORDER BY ordinal_position").fetchall()]
     conn.commit()
+    cols = "league_id, game_id, name, tag, rating"
     for _d, p in parts:
         rows = pq.read_table(p).to_pylist()
         if not rows:
             continue
-        use = [c for c in tcols if c in rows[0] and c != "id"]
-        if not use or "name" not in tcols or "tag" not in tcols:
-            print(f"skip elo_history/{p.name}: no shared columns with (name, tag)")
+        if not {"league_name", "game_id", "name", "tag", "rating"} <= set(rows[0]):
+            print(f"skip elo_history/{p.name}: not in Nick's elo_history format")
             continue
-        league_col = "league_id" in tcols and "league_name" in rows[0]
-        if league_col:
-            use.append("league_id")
         with conn.transaction():
             ids: Dict[str, int] = {}
-            if league_col:
-                for name in {r["league_name"] for r in rows}:
-                    got = cur.execute("SELECT id FROM leagues WHERE name = %s", (name,)).fetchone()
-                    if got:
-                        ids[name] = got[0]
+            for name in {r["league_name"] for r in rows}:  # same resolution as games/league_* parts
+                cur.execute("INSERT INTO leagues (name) VALUES (%s) ON CONFLICT (name) DO NOTHING", (name,))
+                ids[name] = cur.execute("SELECT id FROM leagues WHERE name = %s", (name,)).fetchone()[0]
             cur.execute("CREATE TEMP TABLE bb_stage_elo (LIKE elo_history INCLUDING DEFAULTS) ON COMMIT DROP")
-            cols = ", ".join(use)
             with cur.copy(f"COPY bb_stage_elo ({cols}) FROM STDIN") as cp:
                 for r in rows:
-                    vals = [ids.get(r["league_name"]) if c == "league_id" else r.get(c) for c in use]
-                    if league_col and vals[-1] is None:
-                        continue
-                    cp.write_row(vals)
-            cur.execute(f"INSERT INTO elo_history ({cols}) SELECT {', '.join('s.' + c for c in use)} "
-                        "FROM bb_stage_elo s WHERE EXISTS (SELECT 1 FROM agents a WHERE a.name = s.name AND a.tag = s.tag) "
+                    cp.write_row([ids[r["league_name"]], r["game_id"], r["name"], r["tag"], r["rating"]])
+            cur.execute(f"INSERT INTO elo_history ({cols}) SELECT {', '.join('s.' + c for c in cols.split(', '))} "
+                        "FROM bb_stage_elo s "
+                        "WHERE EXISTS (SELECT 1 FROM agents a WHERE a.name = s.name AND a.tag = s.tag) "
+                        "AND EXISTS (SELECT 1 FROM games g WHERE g.id = s.game_id) "
                         "ON CONFLICT DO NOTHING")
-            print(f"elo_history/{p.name}: {len(rows)} rows staged, {cur.rowcount} inserted (columns {use})")
+            print(f"elo_history/{p.name}: {len(rows)} rows staged, {cur.rowcount} inserted")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
