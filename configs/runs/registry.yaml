@@ -1,0 +1,64 @@
+# League run registry: which runs exist, how they descend from each other, which
+# ones are "major" (shown on the clean Elo chart), and which checkpoints became
+# releases. Read by scripts/run_registry.py (list / validate / add) and
+# scripts/league_elo_chart.py.
+#
+# Facts that run.json (written by scripts/experiment.py) already records are not
+# copied here: git commit, start time and the manifest status come from
+# <run_dir>/run.json, and an automatic stop reason from <run_dir>/league/STOPPED_REASON.
+# The optional "status" field below only overrides runs whose manifest is stale.
+#
+# Fields per entry:
+#   id          short unique id (usually the run dir name under runs/)
+#   version     semantic version of the run, with periods
+#   kind        league (training run, plotted) | sweep (clone-vs-clone extra games for Elo)
+#   run_dir     run directory; relative to the repo root, or absolute / ../ for runs
+#               that live in another worktree
+#   config      experiment config in configs/experiments/
+#   parent      {id, update}: the run and update whose snapshot this run started from
+#               (null for a root run). Child updates are plotted at parent update + k.
+#   major       true = plotted on the clean chart by default
+#   status      optional override: running | stopped | done
+#   stop_reason optional text shown with status stopped
+#   note        one line
+#   releases    optional list of {tag, update}: git release tags for checkpoints of this run
+schema_version: 1
+runs:
+  - id: league_ba_v0.1.0
+    version: 0.1.0
+    kind: league
+    run_dir: runs/league_ba_v0.1.0/20261216_190905
+    config: configs/experiments/league_ba_v0.1.1.yaml
+    parent: null
+    major: true
+    note: First BA league run (config v0.1.1 added stopping rules on resume); peaked at u300, collapsed after the anchor decayed to 0.
+    releases:
+      - tag: v1.0.0
+        update: 300
+
+  - id: league_ba_v0.2.0
+    version: 0.2.0
+    kind: league
+    run_dir: runs/league_ba_v0.2.0/20261217_110032
+    config: configs/experiments/league_ba_v0.2.0.yaml
+    parent: {id: league_ba_v0.1.0, update: 300}
+    major: true
+    note: Restart from v0.1.0 u300 (v1.0.0) with anchor floor 0.02, lr 2.5e-5 and per-minibatch target_kl 0.015.
+
+  - id: bc_league_sweep_v0.2.0
+    version: 0.2.0
+    kind: sweep
+    run_dir: ../Battleboats-eot/runs/bc_league_sweep_v0.2.0/20261216_174846
+    config: configs/experiments/bc_league_sweep_v0.2.0.yaml
+    parent: null
+    major: false
+    note: Clone-vs-clone sweep (420 games) used as extra games in the joint Elo fit.
+
+  - id: bc_league_sweep_v0.3.0
+    version: 0.3.0
+    kind: sweep
+    run_dir: runs/bc_league_sweep_v0.3.0/20261216_201224
+    config: configs/experiments/bc_league_sweep_v0.3.0.yaml
+    parent: null
+    major: false
+    note: Clone-vs-clone sweep (1260 games) used as extra games in the joint Elo fit.

@@ -4,6 +4,8 @@
 # These are large (hundreds of MB of JSONL trajectory data per harvest) and
 # easily reproducible from the scripts — no value in versioning them.
 runs/
+# ...but the versioned run registry lives in configs/runs/.
+!configs/runs/
 
 # Weights & Biases local run logs / cache.
 wandb/
