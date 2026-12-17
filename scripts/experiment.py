@@ -156,13 +156,25 @@ def gpu_lock(runs_root: Path, enabled: bool, log_path: Path):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def run_step(cmd: List[str], log_path: Path, env: Dict[str, str]) -> int:
+FLUSH_EVERY_SEC = 60
+
+
+def run_step(cmd: List[str], log_path: Path, env: Dict[str, str], on_tick=None, append: bool = False) -> int:
+    """Run one step. on_tick (if given) is called every FLUSH_EVERY_SEC while
+    it runs, so long or open-ended steps stream their metrics to wandb."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w") as log:
+    with log_path.open("a" if append else "w") as log:
         log.write("$ " + " ".join(cmd) + "\n")
         log.flush()
-        proc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=_ROOT)
-    return proc.returncode
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=_ROOT)
+        while True:
+            try:
+                return proc.wait(timeout=FLUSH_EVERY_SEC if on_tick else None)
+            except subprocess.TimeoutExpired:
+                try:
+                    on_tick()
+                except Exception as exc:  # tracking must never stop a run
+                    print(f"[experiment] tick failed: {type(exc).__name__}: {exc}", flush=True)
 
 
 def standard_eval(ev: Dict[str, Any], run_dir: Path, env: Dict[str, str]) -> Dict[str, Any]:
@@ -313,6 +325,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         run_dir=run_dir,
         no_wandb=args.no_wandb,
         project=args.wandb_project,
+        run_id=tracking.saved_run_id(run_dir) if args.resume is not None else None,
+        resume="allow" if args.resume is not None else None,
     )
 
     env = dict(os.environ)
@@ -342,7 +356,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ts = time.time()
         with gpu_lock(args.runs_root, bool(step.get("gpu")), log_path):
             tl = time.time()
-            rc = run_step(cmd, log_path, env)
+            rc = run_step(cmd, log_path, env, on_tick=tracker.flush_children if tracker.enabled else None,
+                          append=args.resume is not None)
         data = manifest.load_manifest(run_dir) or data
         data.setdefault("steps", []).append(
             {"name": sname, "cmd": manifest.command_line(cmd), "exit_code": rc,

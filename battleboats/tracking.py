@@ -35,6 +35,8 @@ PROJECT = "battleboats"
 ENV_FILE = "BATTLEBOATS_TRACK_FILE"
 METRICS_FILE = "tracking_metrics.jsonl"
 URL_FILE = "wandb_url.txt"
+ID_FILE = "wandb_id.txt"
+OFFSET_FILE = "tracking_offset.txt"
 
 _OFF_MODES = {"disabled", "dryrun"}
 
@@ -152,6 +154,13 @@ class WandbTracker(Tracker):
         self._wandb = wandb_mod
         self._metrics_file = Path(metrics_file) if metrics_file else None
         self._offset = 0
+        # On a resumed run, skip the records an earlier runner already forwarded.
+        self._offset_file = self._metrics_file.parent / OFFSET_FILE if self._metrics_file else None
+        if self._offset_file is not None and self._offset_file.is_file():
+            try:
+                self._offset = int(self._offset_file.read_text().strip() or 0)
+            except ValueError:
+                self._offset = 0
         self.run_id = getattr(run, "id", None)
         try:
             self.url = run.url
@@ -200,6 +209,8 @@ class WandbTracker(Tracker):
                 if lines and not lines[-1].endswith("\n"):
                     lines = lines[:-1]
                 self._offset += sum(len(l.encode()) for l in lines)
+            if self._offset_file is not None:
+                self._offset_file.write_text(str(self._offset))
         except Exception as exc:
             _warn(f"could not read {self._metrics_file}: {type(exc).__name__}: {exc}")
             return 0
@@ -306,11 +317,25 @@ def start_experiment(
                 (Path(run_dir) / URL_FILE).write_text(t.url + "\n")
             except Exception:
                 pass
+        if t.run_id and run_dir:
+            try:
+                (Path(run_dir) / ID_FILE).write_text(str(t.run_id) + "\n")
+            except Exception:
+                pass
         print(f"[wandb] logging to {t.url}", flush=True)
         return t
     except Exception as exc:
         _warn(f"unavailable ({type(exc).__name__}: {exc}); continuing without wandb")
         return NOOP
+
+
+def saved_run_id(run_dir: Path) -> Optional[str]:
+    """The wandb run id an earlier runner wrote for this run dir (for --resume)."""
+    try:
+        rid = (Path(run_dir) / ID_FILE).read_text().strip()
+        return rid or None
+    except OSError:
+        return None
 
 
 _child: Optional[Tracker] = None

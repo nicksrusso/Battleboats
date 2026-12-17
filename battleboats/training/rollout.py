@@ -49,6 +49,8 @@ class Transition:
     ret: float = 0.0  # value target = advantage + value, filled by GAE
     skill_idx: int = 0  # which sandbox / unit type conditioned the policy
     globals: Optional[torch.Tensor] = None  # (GLOBALS_DIM,) board-wide features
+    turn: int = 0  # engine round at this decision (league turn-time GAE)
+    plan_choice: int = -1  # plan-head sample taken at this decision (plan clones), -1 = none
 
 
 @torch.no_grad()
