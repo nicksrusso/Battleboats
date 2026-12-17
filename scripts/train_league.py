@@ -34,6 +34,7 @@ import json
 import multiprocessing as mp
 import os
 import random
+import shutil
 import statistics
 import sys
 import time
@@ -52,6 +53,7 @@ import torch  # noqa: E402
 from battleboats import tracking  # noqa: E402
 from battleboats.telemetry import TelemetryWriter, file_sha256, utcnow  # noqa: E402
 from battleboats.training.desktop_lock import LockMonitor  # noqa: E402
+from battleboats.training.league_stop import StopConfig, StopMonitor  # noqa: E402
 from battleboats.training.checkpoints import frozen_copy, load_checkpoint, save_checkpoint  # noqa: E402
 from battleboats.training.device import resolve_device  # noqa: E402
 from battleboats.training.league import (  # noqa: E402
@@ -133,6 +135,10 @@ def atomic_save(obj: Any, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def vars_of(cfg: Any) -> Dict[str, Any]:
+    return {k: getattr(cfg, k) for k in cfg.__dataclass_fields__}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--init", required=True, help="plan-clone checkpoint the learner starts from (and the anchor)")
@@ -176,6 +182,17 @@ def main(argv=None) -> int:
     ap.add_argument("--replay-frac", type=float, default=0.01, help="train games whose full trace goes to telemetry")
     ap.add_argument("--clone-tag", default="v0.6.0-iter2", help="agents.tag prefix for the clones (+ sha256 prefix)")
     ap.add_argument("--telemetry-flush-sec", type=float, default=600.0)
+    g = ap.add_argument_group("automatic stopping (0 disables a rule)")
+    g.add_argument("--plateau-min-delta", type=float, default=0.02,
+                   help="an eval improves the best only if it beats it by more than this")
+    g.add_argument("--plateau-patience", type=int, default=6, help="stop after this many evals without improvement")
+    g.add_argument("--collapse-drop", type=float, default=0.10, help="eval score this far below best counts as collapse")
+    g.add_argument("--collapse-evals", type=int, default=2, help="stop after this many collapsed evals in a row")
+    g.add_argument("--entropy-floor", type=float, default=1.0, help="policy entropy below this is unhealthy")
+    g.add_argument("--kl-max", type=float, default=0.10, help="approx_kl above this is unhealthy")
+    g.add_argument("--anchor-kl-max", type=float, default=1.0, help="anchor_kl above this is unhealthy")
+    g.add_argument("--health-patience", type=int, default=5, help="unhealthy updates in a row before stopping")
+    g.add_argument("--max-consecutive-errors", type=int, default=20, help="stop after this many failed games in a row")
     a = ap.parse_args(argv)
 
     out = a.save_dir
@@ -222,6 +239,10 @@ def main(argv=None) -> int:
         random.seed(a.seed)
         torch.manual_seed(a.seed)
         (out / "args.json").write_text(json.dumps(vars(a), default=str, indent=1))
+    stop_cfg = StopConfig.from_args(a)
+    monitor = StopMonitor(stop_cfg)
+    stop_reason: Optional[str] = None
+    (out / "args_current.json").write_text(json.dumps(vars(a), default=str, indent=1))
     rng = random.Random(random.getrandbits(64))
     run_id = a.run_id or f"{out.resolve().parent.parent.name}/{out.resolve().parent.name}"
     tw = TelemetryWriter(out / "telemetry", flush_sec=a.telemetry_flush_sec)
@@ -424,10 +445,60 @@ def main(argv=None) -> int:
         (out / "eval_latest.json").write_text(json.dumps(res, indent=1))
         tracker.log(dict(m, **{"eval/update": v}), step=v)
         st["evals_done"].append(v)
+        why = monitor.on_eval(v, m["eval/score_mean"])
+        if monitor.improved:
+            keep_best(v)
+        print(f"[league] eval v{v}: best {monitor.best_score:.3f} (u{monitor.best_update}), "
+              f"{monitor.since_best}/{a.plateau_patience} evals without improvement, "
+              f"collapse run {monitor.collapse_run}/{a.collapse_evals}", flush=True)
+        if why:
+            request_stop(why)
         print("[league] eval v%d: score %.3f win s0 %.2f s1 %.2f decisive %.2f turns %s landing %.3f | %s" % (
             v, m["eval/score_mean"], m["eval/win_rate_seat0"], m["eval/win_rate_seat1"], m["eval/decisive_rate"],
             m["eval/turns_median"], m["eval/landing_share"],
             " ".join(f"{n[:4]}={m[f'eval/score/{n}']:.2f}" for n in sorted(clones))), flush=True)
+
+    def keep_best(v: int) -> None:
+        """Copy the evaluated weights of update v to best.pt (atomic)."""
+        src = weights_path(v)
+        if not src.is_file():
+            src = out / "snapshots" / f"snap_u{v:06d}.pt"
+        if not src.is_file():
+            print(f"[league] best checkpoint for v{v} not found; best.pt unchanged", flush=True)
+            return
+        tmp = out / "best.pt.tmp"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, out / "best.pt")
+        (out / "best.json").write_text(json.dumps({"update": v, "eval_score": monitor.best_score,
+                                                   "source": str(src)}, indent=1))
+
+    # Rebuild the stopping state from finished evals, so a restart keeps the same best/patience.
+    hist: Dict[int, float] = {}
+    if (out / "evals.jsonl").is_file():
+        for line in (out / "evals.jsonl").read_text().splitlines():
+            if line.strip():
+                e = json.loads(line)
+                hist[int(e["update"])] = float(e["metrics"]["eval/score_mean"])
+    for v in sorted(hist):
+        why = monitor.on_eval(v, hist[v])
+        if monitor.improved:
+            keep_best(v)
+        if why and stop_reason is None:
+            stop_reason = why + " (from earlier evals)"
+    if hist:
+        print(f"[league] stopping rules: best eval {monitor.best_score:.3f} at update {monitor.best_update}; "
+              f"{monitor.since_best} evals since improvement", flush=True)
+    if (out / "STOPPED_REASON").exists():
+        (out / "STOPPED_REASON").unlink()  # a direct relaunch (not via the driver, which refuses while it exists) clears it
+
+    def request_stop(reason: str) -> None:
+        nonlocal stop_reason
+        if stop_reason is None:
+            stop_reason = reason
+            print(f"[league] AUTO-STOP: {reason}", flush=True)
+
+    if stop_reason is not None:
+        print(f"[league] AUTO-STOP: {stop_reason}", flush=True)
 
     ctx = mp.get_context("spawn")
     # Pool sized for the locked case; the cap below decides how many games run at
@@ -475,9 +546,10 @@ def main(argv=None) -> int:
     mem_paused = False
     try:
         while True:
-            stopping = stop_file.exists()
+            stopping = stop_file.exists() or stop_reason is not None
             if stopping and upd_fut is None:
-                print("[league] STOP file found; saving and exiting", flush=True)
+                print("[league] STOP file found; saving and exiting" if stop_reason is None
+                      else f"[league] stopping: {stop_reason}", flush=True)
                 break
             if a.max_updates and st["update"] >= a.max_updates and upd_fut is None:
                 break
@@ -518,9 +590,10 @@ def main(argv=None) -> int:
                     st["errors"] += 1
                     consecutive_errors += 1
                     print(f"[league] game {job['job_id']} failed: {type(exc).__name__}: {exc}", flush=True)
-                    if consecutive_errors >= 20:
-                        raise
-                    if job["kind"] == "eval":
+                    if a.max_consecutive_errors > 0 and consecutive_errors >= a.max_consecutive_errors:
+                        request_stop(f"errors: {consecutive_errors} games failed in a row "
+                                     f"(last: {type(exc).__name__}: {exc})")
+                    if job["kind"] == "eval" and stop_reason is None:
                         priority.append(job)
                     continue
                 trans = r.pop("transitions")
@@ -562,7 +635,9 @@ def main(argv=None) -> int:
             upd_buf = upd_gs = None
             for k, val in pm.items():
                 if isinstance(val, float) and val != val:
-                    raise SystemExit(f"NaN in {k} at update {u}")
+                    request_stop(f"nan: {k} is NaN at update {u}")
+            if any(isinstance(v_, float) and v_ != v_ for v_ in pm.values()):
+                break  # NaN: do not publish or count this update; state keeps the last good save
             n_dec = len(buffer_done)
             rets = torch.tensor([t_.ret for t_ in buffer_done])
             vals = torch.tensor([t_.value for t_ in buffer_done])
@@ -661,6 +736,9 @@ def main(argv=None) -> int:
             })
             telemetry_pfsp(u)
             save_state()
+            why = monitor.on_update(u, pm["entropy"], pm["approx_kl"], pm["anchor_kl"], value_only)
+            if why:
+                request_stop(why)
             if tw.due():
                 tw.flush()  # after the state save, so parts never run ahead of the saved state
             print("[league] u%d %s games=%d dec=%d score=%.3f vsC=%.3f pl=%.4f vl=%.4f ent=%.3f kl=%.4f akl=%.4f clip=%.3f ep=%d ppo=%.0fs upd=%.0fs mem=%.1fG rss=%.1fG" % (
@@ -679,6 +757,13 @@ def main(argv=None) -> int:
         games_log.close()
         ex.shutdown(wait=False, cancel_futures=True)
     (out / "metrics.json").write_text(json.dumps({"update": st["update"], "games": st["games"]}, indent=1))
+    if stop_reason is not None:
+        # Terminal: the driver does not restart a run that has STOPPED_REASON.
+        (out / "STOPPED_REASON").write_text(json.dumps({
+            "reason": stop_reason, "update": st["update"], "games": st["games"], "time": time.strftime("%F %T %Z"),
+            "best": monitor.status(), "stop_config": vars_of(stop_cfg),
+        }, indent=1) + "\n")
+        print(f"[league] wrote {out / 'STOPPED_REASON'}; best eval checkpoint: {out / 'best.pt'}", flush=True)
     return 0
 
 
