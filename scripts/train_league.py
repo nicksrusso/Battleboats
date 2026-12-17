@@ -463,6 +463,8 @@ def main(argv=None) -> int:
         src = weights_path(v)
         if not src.is_file():
             src = out / "snapshots" / f"snap_u{v:06d}.pt"
+        if not src.is_file() and v == 0:
+            src = Path(init_path)  # update 0 is the unmodified --init clone
         if not src.is_file():
             print(f"[league] best checkpoint for v{v} not found; best.pt unchanged", flush=True)
             return
@@ -485,6 +487,8 @@ def main(argv=None) -> int:
             keep_best(v)
         if why and stop_reason is None:
             stop_reason = why + " (from earlier evals)"
+    if monitor.best_update is not None and not (out / "best.pt").exists():
+        keep_best(monitor.best_update)
     if hist:
         print(f"[league] stopping rules: best eval {monitor.best_score:.3f} at update {monitor.best_update}; "
               f"{monitor.since_best} evals since improvement", flush=True)
