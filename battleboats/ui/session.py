@@ -21,7 +21,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from battleboats.core.combat import pk
 from battleboats.agents.random_agent import random_action
@@ -56,6 +56,7 @@ from battleboats.llm.openrouter import (
     safe_error,
 )
 from battleboats.training.acting import policy_action
+from battleboats.training.plan_clone import PlanCloneAgent, is_plan_policy
 from battleboats.training.checkpoints import load_checkpoint
 from battleboats.training.device import resolve_device
 from battleboats.ui.game_log import (
@@ -64,10 +65,14 @@ from battleboats.ui.game_log import (
     decision_record,
     default_log_dir,
     end_record,
+    file_sha256,
     llm_fields,
     log_filename,
+    parse_human_seat,
+    parse_seed,
     serialize_engine,
     start_record,
+    weights_sha256,
 )
 from battleboats.llm.prompt import build_view
 from battleboats.ui.maps import ResolvedMap, resolve_map
@@ -148,11 +153,11 @@ class PlaySession:
         self,
         *,
         opponent: str = "tactical",
-        human_side: int = 0,
+        human_side: Any = 0,
         width: Optional[int] = None,
         height: Optional[int] = None,
         map_spec: Optional[str] = None,
-        seed: int = 0,
+        seed: Any = 0,
         max_turns: Optional[int] = None,
         map_dir: Path = Path("runs/play_maps"),
         checkpoint: Optional[Path] = None,
@@ -171,8 +176,10 @@ class PlaySession:
         opponent = normalize_agent_kind(opponent)
         if opponent not in ("tactical", "scripted_agent", "random", "checkpoint", "llm", "inkling"):
             raise ValueError(f"unknown opponent {opponent!r}")
-        if human_side not in (0, 1):
-            raise ValueError("human_side must be 0 or 1")
+        human_side, seat_choice = parse_human_seat(human_side)
+        self.seat_choice = seat_choice
+        seed, seed_random = parse_seed(seed)
+        self.seed_random = seed_random
         self.opponent = opponent
         self.human_side = human_side
         self.seed = int(seed)
@@ -226,6 +233,7 @@ class PlaySession:
         self.engine.reset(seed=self.seed)
         self.policy = None
         self.checkpoint = None
+        self._plan_agent = None
         if opponent == "checkpoint":
             if checkpoint is None or not Path(checkpoint).exists():
                 raise FileNotFoundError(f"checkpoint not found: {checkpoint}")
@@ -233,12 +241,24 @@ class PlaySession:
             dev = resolve_device(device)
             self.policy, _ = load_checkpoint(self.checkpoint, dev)
             self.policy.eval()
+            # League / plan-clone checkpoints carry a plan head and expect plan
+            # globals (17 wide); drive them exactly as league self-play does.
+            self._plan_agent = PlanCloneAgent(self.policy) if is_plan_policy(self.policy) else None
+            self.checkpoint_sha256 = file_sha256(self.checkpoint)
+            self.checkpoint_weights_sha256 = weights_sha256(self.checkpoint)
 
         self._log_steps = 0
         self._pending_llm_meta: Optional[dict] = None
         self._game_log_closed = False
         log_root = Path(log_dir) if log_dir is not None else default_log_dir(map_dir)
-        self.log_path = log_root / log_filename(self.map_name, self.opponent, self.seed)
+        self.log_path = log_root / log_filename(self.map_name, self.opponent, self.seed, human_side=self.human_side)
+        n = 1
+        while self.log_path.exists():  # never overwrite an earlier game's log
+            n += 1
+            self.log_path = self.log_path.with_name(
+                log_filename(self.map_name, self.opponent, self.seed, human_side=self.human_side)[:-len(".jsonl")]
+                + f"_{n}.jsonl"
+            )
         self.game_log = GameLog(self.log_path)
         self.game_log.write(start_record(self))
         atexit.register(self._finalize_log_atexit)
@@ -2009,6 +2029,8 @@ const INITIAL_STATE = {state_json};
             self._log_llm_meta(meta)
             return action
         assert self.policy is not None
+        if self._plan_agent is not None:
+            return self._plan_agent.act(self.engine, pid)
         return policy_action(self.policy, self.engine, pid)
 
     def _thinking_label(self) -> str:

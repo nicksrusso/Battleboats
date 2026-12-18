@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import re
 import subprocess
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Dict, List, Optional, TextIO, Tuple
 
 import numpy as np
 
@@ -36,6 +37,91 @@ LOG_FORMAT_VERSION = 1
 _CONFIG_DIR = Path(__file__).resolve().parents[1] / "core" / "config"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_FILES = ("shipTypes.csv", "attackModifiers.csv", "visibilityMatrix.csv")
+
+
+
+def random_seed() -> int:
+    """Fresh 32-bit game seed."""
+    return secrets.randbits(32)
+
+
+def parse_seed(value: Any) -> Tuple[int, bool]:
+    """Return (seed, was_random). None, blank, or "random" picks a fresh 32-bit seed."""
+    if value is None:
+        return random_seed(), True
+    text = str(value).strip().lower()
+    if text in ("", "random", "rand", "none"):
+        return random_seed(), True
+    return int(text), False
+
+
+def parse_human_seat(value: Any) -> Tuple[int, str]:
+    """Return (human_seat, choice). None, blank, or "random" picks seat 0 or 1 at random."""
+    if value is None:
+        return secrets.randbelow(2), "random"
+    text = str(value).strip().lower()
+    if text in ("", "random", "rand"):
+        return secrets.randbelow(2), "random"
+    seat = int(text)
+    if seat not in (0, 1):
+        raise ValueError("human_side must be 0, 1, or random")
+    return seat, str(seat)
+
+
+_SHA_CACHE: Dict[str, Tuple[int, int, str]] = {}
+
+
+def file_sha256(path: Path | str) -> Optional[str]:
+    """sha256 of a file (cached by path, size and mtime), or None if unreadable."""
+    try:
+        p = Path(path)
+        st = p.stat()
+        key = str(p.resolve())
+        hit = _SHA_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+            return hit[2]
+        digest = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        out = digest.hexdigest()
+        _SHA_CACHE[key] = (st.st_size, st.st_mtime_ns, out)
+        return out
+    except OSError:
+        return None
+
+
+def _weights_digest(state: Any, digest: Any, prefix: str = "") -> None:
+    if isinstance(state, dict):
+        for k in sorted(state, key=str):
+            _weights_digest(state[k], digest, f"{prefix}{k}.")
+    elif hasattr(state, "detach"):
+        t = state.detach().cpu().contiguous()
+        digest.update(prefix.encode())
+        digest.update(str(tuple(t.shape)).encode())
+        digest.update(str(t.dtype).encode())
+        digest.update(t.float().numpy().tobytes())
+
+
+def weights_sha256(path: Path | str) -> Optional[str]:
+    """sha256 over the model tensors of a checkpoint, independent of the container
+    format: best.pt (model_state/model_config/update) and the league snapshot of
+    the same update hold identical weights but have different file hashes."""
+    try:
+        import torch
+
+        obj = torch.load(Path(path), map_location="cpu", weights_only=False)
+    except Exception:
+        return None
+    if isinstance(obj, dict) and isinstance(obj.get("model_state"), dict):
+        state = obj["model_state"]
+    elif isinstance(obj, dict) and isinstance(obj.get("state_dict"), dict):
+        state = obj["state_dict"]
+    else:
+        state = obj
+    digest = hashlib.sha256()
+    _weights_digest(state, digest)
+    return digest.hexdigest()
 
 
 def default_log_dir(map_dir: Path | str) -> Path:
@@ -195,10 +281,17 @@ def _safe_token(value: str, limit: int = 40) -> str:
     return (cleaned or "x")[:limit]
 
 
-def log_filename(map_name: str, opponent: str, seed: int, when: Optional[datetime] = None) -> str:
+def log_filename(
+    map_name: str,
+    opponent: str,
+    seed: int,
+    when: Optional[datetime] = None,
+    human_side: Optional[int] = None,
+) -> str:
     when = when or datetime.now()
     ts = when.strftime("%Y%m%dT%H%M%S")
-    return f"{ts}_{_safe_token(map_name)}_{_safe_token(opponent)}_seed{int(seed)}.jsonl"
+    seat = "" if human_side is None else f"_seat{int(human_side)}"
+    return f"{ts}_{_safe_token(map_name)}_{_safe_token(opponent)}_seed{int(seed)}{seat}.jsonl"
 
 
 class GameLog:
@@ -265,8 +358,14 @@ def start_record(session) -> dict:
             "reasoning": session.llm_reasoning,
             "temperature": session.llm_temperature,
         }
+    rec["human_seat"] = int(session.human_side)
+    rec["seat_choice"] = getattr(session, "seat_choice", str(int(session.human_side)))
+    rec["seed_random"] = bool(getattr(session, "seed_random", False))
     if session.checkpoint is not None:
         rec["checkpoint"] = str(session.checkpoint)
+        rec["checkpoint_path"] = str(session.checkpoint)
+        rec["checkpoint_sha256"] = getattr(session, "checkpoint_sha256", None) or file_sha256(session.checkpoint)
+        rec["checkpoint_weights_sha256"] = getattr(session, "checkpoint_weights_sha256", None)
     return rec
 
 
@@ -316,7 +415,16 @@ def end_record(session, *, complete: bool, reason: str) -> dict:
         "max_turns": int(session.max_turns),
         "steps": int(getattr(session, "_log_steps", 0)),
         "state": serialize_engine(session.engine),
+        "human_seat": int(session.human_side),
+        "opponent_seat": 1 - int(session.human_side),
+        "winner_seat": session.engine.winner,
     }
+    if complete:
+        w = session.engine.winner
+        rec["human_result"] = "draw" if w is None else ("win" if int(w) == int(session.human_side) else "loss")
+    if session.checkpoint is not None:
+        rec["checkpoint_path"] = str(session.checkpoint)
+        rec["checkpoint_sha256"] = getattr(session, "checkpoint_sha256", None)
     if session._uses_llm():
         rec["llm_totals"] = dict(session.llm_totals)
         rec["llm"] = {
