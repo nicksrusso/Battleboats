@@ -617,6 +617,62 @@ class PlaySession:
             rows.append(row)
         return rows
 
+    def _spot_sources(self) -> List[Tuple[Pos, Any]]:
+        """(position, spotter key) for every friendly ship and friendly port."""
+        engine = self.engine
+        me = engine.players[self.human_side]
+        out: List[Tuple[Pos, Any]] = []
+        for sid in me.owned_ship_ids:
+            ship = engine.ships.get(sid)
+            if ship is not None:
+                out.append((tuple(ship.position), ship.type))
+        for pos in me.owned_port_positions:
+            out.append((tuple(pos), PORT))
+        return out
+
+    def visible_tiles(self, target: Any) -> set:
+        """Tiles where an enemy ``target`` (ShipType or PORT) would be spotted right now.
+
+        Uses the engine's spotting matrix (Manhattan distance, spotter-dependent).
+        """
+        engine = self.engine
+        w, h = engine.map.width, engine.map.height
+        out: set = set()
+        for (sx, sy), kind in self._spot_sources():
+            r = float(spot_distance(kind, target))
+            ri = int(r)
+            for dx in range(-ri, ri + 1):
+                for dy in range(-ri, ri + 1):
+                    if abs(dx) + abs(dy) <= r:
+                        x, y = sx + dx, sy + dy
+                        if 0 <= x < w and 0 <= y < h:
+                            out.add((x, y))
+        return out
+
+    def fog_grids(self) -> Dict[str, List[List[int]]]:
+        """Per-tile visibility for the human seat, rows y=0..h-1 (same layout as terrain).
+
+        Spotting range depends on the target, so three masks are sent:
+        - ``surface``: an enemy ship of ANY non-submarine type would be seen
+        - ``sub``: an enemy submarine would be seen
+        - ``any``: anything at all (the easiest-to-spot target type) would be seen
+        """
+        engine = self.engine
+        w, h = engine.map.width, engine.map.height
+        surface_targets = [t for t in ShipType if t != ShipType.SUBMARINE]
+        surface: Optional[set] = None
+        for t in surface_targets:
+            vt = self.visible_tiles(t)
+            surface = vt if surface is None else (surface & vt)
+        surface = surface or set()
+        sub = self.visible_tiles(ShipType.SUBMARINE)
+        anyv = set(surface) | sub | self.visible_tiles(PORT)
+
+        def grid(tiles: set) -> List[List[int]]:
+            return [[1 if (x, y) in tiles else 0 for x in range(w)] for y in range(h)]
+
+        return {"surface": grid(surface), "sub": grid(sub), "any": grid(anyv)}
+
     def status(self) -> dict:
         me = self.engine.players[self.human_side]
         sighted = sum(1 for s in me.sightings.values() if s.fresh)
@@ -815,6 +871,24 @@ class PlaySession:
                 }
             )
 
+        if self.over:
+            # Game over: reveal the full board.
+            enemy_ports = []
+            for pos in sorted(engine.ports):
+                p = engine.ports[pos]
+                if int(p.owner) == me_id:
+                    continue
+                enemy_ports.append(
+                    {
+                        "pos": [pos[0], pos[1]],
+                        "is_home": bool(p.is_home),
+                        "owner": int(p.owner),
+                        "fresh": True,
+                        "turn_seen": int(engine.turn),
+                        "stale_turns": 0,
+                    }
+                )
+
         enemy_ships = []
         for sid, sight in sorted(me.sightings.items()):
             stats = BASE_STATS[sight.type]
@@ -832,6 +906,27 @@ class PlaySession:
                     "speed": int(stats.speed),
                 }
             )
+
+        if self.over:
+            enemy_ships = []
+            for sid, ship in sorted(engine.ships.items()):
+                if ship.owner == me_id:
+                    continue
+                stats = BASE_STATS[ship.type]
+                enemy_ships.append(
+                    {
+                        "id": ship.id,
+                        "type": ship.type.value,
+                        "code": _SHIP_CODE[ship.type],
+                        "pos": [ship.position[0], ship.position[1]],
+                        "fresh": True,
+                        "turn_seen": int(engine.turn),
+                        "stale_turns": 0,
+                        "strength": float(stats.strength),
+                        "attack_range": int(stats.attack_range),
+                        "speed": int(stats.speed),
+                    }
+                )
 
         ship_catalog = [
             {
@@ -857,6 +952,8 @@ class PlaySession:
             "log": self.entries[-60:],
             "recent_opponent_moves": self.recent_opponent_moves,
             "recent_combat": self.recent_combat,
+            "fog": None if self.over else self.fog_grids(),
+            "revealed": bool(self.over),
             "error": self.error,
         }
 
@@ -1095,7 +1192,8 @@ class PlaySession:
       <strong>Legend:</strong>
       Blue = your ships · Gold outline = your ports (H home, P satellite) ·
       Bright Red = enemy in sight · Faded Red = stale last-known sighting ·
-      Unsighted enemy ports appear as land.
+      Unsighted enemy ports appear as land.<br>
+      Fog of war: dark tiles = outside all your vision · medium-dim tiles = only very visible targets (e.g. ports/carriers) could be seen · light corner hatch = surface ships visible but enemy subs hidden. Full board is revealed when the game ends.
       Codes: CV Carrier, BB Battleship, CA Cruiser, DD Destroyer, SS Submarine, AK Merchant, LC Landing, CB Builder.
     </div>
   </div>
@@ -1355,6 +1453,37 @@ const INITIAL_STATE = {state_json};
     for (let gy = 0; gy < h; gy += stepY) {{
       const [_, py] = gridToCanvas(0, gy, h);
       ctx.fillText(String(gy), PAD_L - 5, py + cellSize / 2);
+    }}
+
+    // Fog of war: dim tiles outside current vision (surface vision; hatch where subs stay hidden)
+    const fog = state.fog;
+    if (fog && !state.status.over) {{
+      for (let gy = 0; gy < h; gy++) {{
+        for (let gx = 0; gx < w; gx++) {{
+          const [px, py] = gridToCanvas(gx, gy, h);
+          const surf = fog.surface[gy][gx] === 1;
+          const sub = fog.sub[gy][gx] === 1;
+          const any = fog.any[gy][gx] === 1;
+          if (!any) {{
+            ctx.fillStyle = "rgba(2, 6, 12, 0.62)";
+            ctx.fillRect(px, py, cellSize, cellSize);
+          }} else if (!surf) {{
+            ctx.fillStyle = "rgba(2, 6, 12, 0.38)";
+            ctx.fillRect(px, py, cellSize, cellSize);
+          }}
+          if (surf && !sub && cellSize >= 10) {{
+            // In surface vision but enemy subs here would be hidden: light hatch.
+            ctx.save();
+            ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(px + cellSize * 0.65, py + cellSize);
+            ctx.lineTo(px + cellSize, py + cellSize * 0.65);
+            ctx.stroke();
+            ctx.restore();
+          }}
+        }}
+      }}
     }}
 
     // Visible opponent move trails

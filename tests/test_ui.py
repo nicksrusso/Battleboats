@@ -361,6 +361,15 @@ def _assert_state_is_fog_safe(state: dict, engine, human_id: int, ever_seen: set
     """The browser payload must not contain unseen enemy units/positions or LLM text."""
     human = engine.players[human_id]
     own_ids = set(human.owned_ship_ids)
+    if (state.get("status") or {}).get("over"):
+        # Game over: the full board may be revealed.
+        assert state.get("revealed") is True
+        assert state.get("fog") is None
+        enemy_ids = {sid for sid, sh in engine.ships.items() if sh.owner != human_id}
+        assert enemy_ids <= {es["id"] for es in state.get("enemy_ships") or []}
+        return
+    assert state.get("revealed") is False
+    assert state.get("fog") is not None
     last = (state.get("status") or {}).get("last_llm") or {}
     for key in _BANNED_LLM_FIELDS:
         assert not last.get(key), f"UI last_llm leaked {key}: {last.get(key)!r}"
@@ -495,5 +504,217 @@ def test_full_game_via_api_vs_scripted_opponents_is_fog_safe(
         assert state["status"]["over"] is True
         assert state["status"]["result"]
         _assert_state_is_fog_safe(state, session.engine, human_side, ever_seen)
+    finally:
+        _stop_ui_server(httpd, thread)
+
+
+# ---- fog-of-war visibility (human play UI) ----
+
+from battleboats.core.shipyard.ship_data import PORT, spot_distance  # noqa: E402
+
+_LEAGUE_BEST = (
+    Path(__file__).resolve().parents[1]
+    / "runs/league_ba_v0.2.0/20261217_110032/league/best.pt"
+)
+if not _LEAGUE_BEST.exists():
+    _LEAGUE_BEST = Path.home() / "Desktop/repos/Battleboats/runs/league_ba_v0.2.0/20261217_110032/league/best.pt"
+
+
+def _spot_sources(engine, pid: int):
+    me = engine.players[pid]
+    src = [(tuple(engine.ships[s].position), engine.ships[s].type) for s in me.owned_ship_ids if s in engine.ships]
+    src += [(tuple(p), PORT) for p in me.owned_port_positions]
+    return src
+
+
+def _tile_seen(engine, pid: int, pos, target) -> bool:
+    return any(
+        engine.map.manhattan(tuple(sp), tuple(pos)) <= spot_distance(kind, target)
+        for sp, kind in _spot_sources(engine, pid)
+    )
+
+
+def _assert_active_fog(state: dict, engine, human_id: int) -> None:
+    """Active game: payload carries only what the human seat currently sees / last saw."""
+    assert not state["status"]["over"]
+    assert state["revealed"] is False
+    human = engine.players[human_id]
+    enemy_ids = {sid for sid, sh in engine.ships.items() if sh.owner != human_id}
+
+    # Enemy ships: only ones with a sighting record, at the sighting's (last-known) position.
+    payload_ids = {es["id"] for es in state["enemy_ships"]}
+    assert payload_ids <= set(human.sightings), f"unsighted enemy ships leaked: {payload_ids - set(human.sightings)}"
+    for es in state["enemy_ships"]:
+        sg = human.sightings[es["id"]]
+        assert es["pos"] == [sg.position[0], sg.position[1]]
+    for sid in enemy_ids:
+        if sid not in human.sightings:
+            assert sid not in payload_ids
+            live = tuple(engine.ships[sid].position)
+            for es in state["enemy_ships"]:
+                assert tuple(es["pos"]) != live or es["id"] == sid
+
+    # Enemy ports: only sighted ones.
+    for ep in state["enemy_ports"]:
+        assert tuple(ep["pos"]) in human.port_sightings
+
+    # No hidden enemy economy anywhere in the payload.
+    blob = json.dumps({k: v for k, v in state.items() if k != "log"})
+    for key in ('"enemy_cash"', '"opponent_cash"', '"income"', '"buy_queue"'):
+        assert key not in blob
+    assert state["status"]["cash"] == human.cash
+
+    # Fog masks agree with the engine spotting matrix and with fresh sightings.
+    fog = state["fog"]
+    w, h = engine.map.width, engine.map.height
+    for y in range(h):
+        for x in range(w):
+            assert bool(fog["sub"][y][x]) == _tile_seen(engine, human_id, (x, y), ShipType.SUBMARINE)
+            assert bool(fog["any"][y][x]) == any(
+                _tile_seen(engine, human_id, (x, y), t) for t in list(ShipType) + [PORT]
+            )
+    for sid, sg in human.sightings.items():
+        if sg.fresh and sid in engine.ships:
+            x, y = sg.position
+            assert fog["any"][y][x] == 1
+            if sg.type == ShipType.SUBMARINE:
+                assert fog["sub"][y][x] == 1
+    # Own ships/ports sit inside own vision.
+    for sid in human.owned_ship_ids:
+        if sid in engine.ships:
+            x, y = engine.ships[sid].position
+            assert fog["any"][y][x] == 1
+
+
+def _adjacent_water(engine, pos):
+    return [
+        (pos[0] + dx, pos[1] + dy)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        if engine.map.in_bounds((pos[0] + dx, pos[1] + dy))
+        and engine.map.is_water((pos[0] + dx, pos[1] + dy))
+        and not engine.map.is_occupied((pos[0] + dx, pos[1] + dy))
+    ]
+
+
+@pytest.mark.parametrize("human_side", (0, 1))
+def test_ui_fog_hides_unspotted_and_shows_spotted_enemy_units(tmp_path: Path, human_side: int) -> None:
+    session = PlaySession(
+        opponent="random",
+        human_side=human_side,
+        map_spec="48x24",
+        seed=3982541016,
+        map_dir=tmp_path / "maps",
+        log_dir=tmp_path / "logs",
+    )
+    engine = session.engine
+    opp = 1 - human_side
+    state = session.to_state_dict()
+    _assert_active_fog(state, engine, human_side)
+
+    # Hidden enemy submarine next to the opponent's home port (ports spot subs only at range 1
+    # and it is far from our forces): must be absent from the payload.
+    opp_home = tuple(engine.players[opp].home_port)
+    hidden = None
+    for p in _adjacent_water(engine, opp_home):
+        sub = engine._spawn_ship(opp, ShipType.SUBMARINE, p)
+        engine._refresh_sightings()
+        if sub.id not in engine.players[human_side].sightings:
+            hidden = sub
+            break
+        engine._destroy_ship(sub.id)
+    state = session.to_state_dict()
+    assert hidden is not None, "expected a hidden enemy submarine near the opponent home port"
+    if hidden is not None:
+        assert hidden.id not in {es["id"] for es in state["enemy_ships"]}
+        hx, hy = hidden.position
+        assert state["fog"]["sub"][hy][hx] == 0
+    _assert_active_fog(state, engine, human_side)
+
+    # Spotted enemy: put an enemy destroyer next to one of our ships/ports -> must appear fresh.
+    anchor = tuple(engine.players[human_side].home_port)
+    spot = _adjacent_water(engine, anchor)[0]
+    dd = engine._spawn_ship(opp, ShipType.DESTROYER, spot)
+    engine._refresh_sightings()
+    state = session.to_state_dict()
+    shown = next(es for es in state["enemy_ships"] if es["id"] == dd.id)
+    assert shown["fresh"] is True and shown["pos"] == list(spot) and shown["code"] == "DD"
+    _assert_active_fog(state, engine, human_side)
+
+    # The rendered page embeds the same fog-safe state and draws the fog overlay.
+    html = session.render_html()
+    assert "Fog of war: dim tiles" in html
+    embedded = json.loads(html.split("const INITIAL_STATE = ", 1)[1].split(";\n", 1)[0].replace("<\/", "</"))
+    assert hidden.id not in {es["id"] for es in embedded["enemy_ships"]}
+    assert dd.id in {es["id"] for es in embedded["enemy_ships"]}
+    assert embedded["fog"] is not None
+    session.close(complete=False)
+
+
+def test_ui_fog_state_over_http_api_both_seats(tmp_path: Path) -> None:
+    for seat in (0, 1):
+        httpd, thread = _start_ui_server(tmp_path)
+        try:
+            port = httpd.server_address[1]
+            status, state = _json_request(
+                port, "POST", "/api/start",
+                {"opponent": "tactical", "map": "48x24", "human_side": seat, "seed": 11 + seat},
+            )
+            assert status == 200, state
+            session = server._SESSION
+            assert session.human_side == seat
+            _assert_active_fog(state, session.engine, seat)
+            for _ in range(3):
+                if state["status"]["over"]:
+                    break
+                end = next(a for a in state["legal_actions"] if a.get("type") == "end_turn")
+                status, state = _json_request(port, "POST", "/api/action", {"index": end["index"]})
+                assert status == 200, state
+                if not state["status"]["over"]:
+                    _assert_active_fog(state, session.engine, seat)
+            status, polled = _json_request(port, "GET", "/api/state")
+            assert status == 200
+            if not polled["status"]["over"]:
+                _assert_active_fog(polled, session.engine, seat)
+        finally:
+            _stop_ui_server(httpd, thread)
+
+
+@pytest.mark.skipif(not _LEAGUE_BEST.exists(), reason="league v0.2.0 best.pt not present")
+@pytest.mark.parametrize("human_side", (0, 1))
+def test_ui_play_vs_league_best_checkpoint_on_cpu_is_fog_safe(tmp_path: Path, human_side: int) -> None:
+    httpd, thread = _start_ui_server(tmp_path)
+    try:
+        port = httpd.server_address[1]
+        status, state = _json_request(
+            port, "POST", "/api/start",
+            {
+                "opponent": "checkpoint",
+                "checkpoint": str(_LEAGUE_BEST),
+                "map": "48x24",
+                "human_side": human_side,
+                "seed": 3982541016,
+            },
+        )
+        assert status == 200, state
+        session = server._SESSION
+        assert session.human_side == human_side
+        _assert_active_fog(state, session.engine, human_side)
+        moves = 0
+        for _ in range(4):
+            if state["status"]["over"]:
+                break
+            legal = state["legal_actions"]
+            pick = next((a for a in legal if a.get("type") == "move"), None)
+            if pick is None or moves >= 2:
+                pick = next(a for a in legal if a.get("type") == "end_turn")
+            else:
+                moves += 1
+            status, state = _json_request(port, "POST", "/api/action", {"index": pick["index"]})
+            assert status == 200, state
+            assert not state.get("error"), state.get("error")
+            if not state["status"]["over"]:
+                assert state["status"]["to_move"] == human_side
+                _assert_active_fog(state, session.engine, human_side)
+        assert state["status"]["turn"] >= 2
     finally:
         _stop_ui_server(httpd, thread)
