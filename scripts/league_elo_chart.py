@@ -41,6 +41,7 @@ import pandas as pd  # noqa: E402
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import run_registry as rr  # noqa: E402
+import human_games_elo as hg  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("league_elo", SCRIPTS / "league_elo.py")
 le = importlib.util.module_from_spec(_spec)
@@ -121,8 +122,26 @@ def agent_name(run_path: Path) -> str:
     return f"{run_path.parent.name}/{run_path.name}"
 
 
+def _data_roots(repo_root: Path, runs_root: Optional[Path]) -> List[Path]:
+    roots = [Path(repo_root)]
+    if runs_root is not None:
+        roots.append(Path(runs_root).resolve().parent)
+    main_root = rr.main_worktree_root(Path(repo_root))
+    if main_root is not None:
+        roots.append(main_root)
+    return roots
+
+
+def default_human_dir(repo_root: Path, runs_root: Optional[Path]) -> Optional[Path]:
+    for root in _data_roots(repo_root, runs_root):
+        d = root / "runs" / "human_games"
+        if d.is_dir():
+            return d
+    return None
+
+
 def joint_fit(entries: List[rr.Entry], repo_root: Path, runs_root: Optional[Path], bootstrap: int = 200,
-              seed: int = 0) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+              seed: int = 0, human_dir: Optional[Path] = None) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     leagues = [e for e in entries if e.kind == "league"]
     sweeps = [e for e in entries if e.kind == "sweep"]
     frames, report = [], {"runs": {}, "sweeps": []}
@@ -154,6 +173,23 @@ def joint_fit(entries: List[rr.Entry], repo_root: Path, runs_root: Optional[Path
         report["sweeps"].append(erep)
         if len(extra):
             df = pd.concat([df, extra], ignore_index=True)
+
+    human_rows: List[dict] = []
+    if human_dir is not None:
+        league_dirs = {names[e.id]: le.league_dir(paths[e.id]) for e in leagues}
+        releases = [root / "releases" for root in _data_roots(repo_root, runs_root)]
+        idx = hg.build_index(league_dirs, releases)
+        human_rows, hrep = hg.load_human_games(Path(human_dir), idx)
+        hrep["record"] = hg.human_record(human_rows)
+        report["human"] = hrep
+        if human_rows:
+            hdf = pd.DataFrame([{
+                "id": f"human:{Path(r['file']).name}", "kind": "human",
+                "p0_name": r["p0_name"], "p0_tag": r["p0_tag"],
+                "p1_name": r["p1_name"], "p1_tag": r["p1_tag"],
+                "winner_seat": r["winner_seat"], "seed": r["seed"],
+            } for r in human_rows])
+            df = pd.concat([df, hdf], ignore_index=True)
 
     # child update 0 == parent snapshot at the parent update
     link: Dict[Tuple[str, str], Tuple[str, str]] = {}
@@ -203,9 +239,11 @@ def joint_fit(entries: List[rr.Entry], repo_root: Path, runs_root: Optional[Path
     rows = []
     for i, (n, t) in enumerate(players):
         is_clone = n.startswith(le.CLONE_PREFIX)
-        rid = None if is_clone else name_to_id.get(n)
-        u = None if is_clone else le.learner_update(t)
-        kind = "clone" if is_clone else ("snapshot" if (n, t) in snaps else "learner")
+        is_human = (n, t) == hg.HUMAN
+        rid = None if (is_clone or is_human) else name_to_id.get(n)
+        u = None if (is_clone or is_human) else le.learner_update(t)
+        kind = "human" if is_human else (
+            "clone" if is_clone else ("snapshot" if (n, t) in snaps else "learner"))
         rows.append(dict(name=n, tag=t, run_id=rid, kind=kind,
                          doctrine=n[len(le.CLONE_PREFIX):].upper() if is_clone else None,
                          update_idx=u, x=None if u is None or rid is None else offs[rid] + u,
@@ -228,6 +266,14 @@ def run_label(e: rr.Entry) -> str:
     return f"{e.label} {e.id}"
 
 
+def _human_line(ax, R: pd.DataFrame) -> None:
+    h = R[R.kind == "human"]
+    if len(h):
+        r = h.iloc[0]
+        ax.axhline(r.elo, ls="-.", lw=1.6, color="k", alpha=0.8,
+                   label=f"human (Nick) {r.elo:.0f} ± {r.elo_sd:.0f}")
+
+
 def plot_clean(path: Path, R: pd.DataFrame, entries: List[rr.Entry], runs: List[rr.Entry], frac: float,
                band: bool, seat_elo: float) -> None:
     import matplotlib
@@ -239,6 +285,7 @@ def plot_clean(path: Path, R: pd.DataFrame, entries: List[rr.Entry], runs: List[
     for _, r in cl.iterrows():
         ax.axhline(r.elo, ls="--", lw=0.7, color="0.55", alpha=0.8,
                    label=f"{SHORT.get(r.doctrine, r.doctrine)} clone {r.elo:.0f}")
+    _human_line(ax, R)
     palette = ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C8", "C9"]
     idx = rr.by_id(entries)
     offs = rr.x_offsets(entries)
@@ -310,6 +357,7 @@ def plot_detailed(path: Path, R: pd.DataFrame, entries: List[rr.Entry], runs: Li
     for _, r in cl.iterrows():
         ax.axhline(r.elo, ls="--", lw=1, color="0.5", alpha=0.8,
                    label=f"{SHORT.get(r.doctrine, r.doctrine)} clone {r.elo:.0f} ± {r.elo_sd:.0f}")
+    _human_line(ax, R)
     palette = ["C0", "C1", "C2", "C3", "C4"]
     offs = rr.x_offsets(entries)
     for c, e in zip(palette * 3, runs):
@@ -362,6 +410,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--frac", type=float, default=0.25, help="LOWESS span as a fraction of points")
     ap.add_argument("--no-band", action="store_true", help="clean mode: no CI band")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--human-games", type=Path, default=None,
+                    help="dir of play-UI JSONL logs (default: runs/human_games when it exists)")
+    ap.add_argument("--include-human", action="store_true", help="include human games (default when the dir exists)")
+    ap.add_argument("--no-human", action="store_true", help="ignore human games")
     a = ap.parse_args(argv)
 
     entries = rr.load_registry(a.registry)
@@ -370,7 +422,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[registry] warning: {w}", file=sys.stderr)
     if errs:
         raise SystemExit("registry invalid: " + "; ".join(errs))
-    R, rep = joint_fit(entries, a.repo_root, a.runs_root, a.bootstrap, a.seed)
+    human_dir = None
+    if not a.no_human:
+        human_dir = a.human_games if a.human_games is not None else default_human_dir(a.repo_root, a.runs_root)
+        if a.include_human and human_dir is None:
+            human_dir = Path(a.repo_root) / "runs" / "human_games"
+    R, rep = joint_fit(entries, a.repo_root, a.runs_root, a.bootstrap, a.seed, human_dir=human_dir)
     leagues = [e for e in entries if e.kind == "league"]
     runs = [e for e in leagues if a.all or e.major]
     mode = ("detailed" if a.detailed else "clean") + ("_all" if a.all else "")
@@ -387,10 +444,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Path(f"{stem}_summary.json").write_text(json.dumps(rep, indent=1, default=str))
     pd.set_option("display.width", 220)
     cols = ["run_id", "kind", "doctrine", "update_idx", "x", "elo", "elo_sd", "boot_low95", "boot_high95", "games"]
-    show = R[(R.kind == "clone") | (R.kind == "snapshot")]
+    show = R[(R.kind == "clone") | (R.kind == "snapshot") | (R.kind == "human")]
     print(show[cols].round(1).to_string(index=False))
     print(json.dumps({k: rep[k] for k in ("games_in_fit", "players", "seat_advantage_elo", "links", "runs")},
                      indent=1, default=str))
+    if "human" in rep:
+        h = rep["human"]
+        hr = R[R.kind == "human"]
+        rec = h.get("record", {})
+        if len(hr):
+            r = hr.iloc[0]
+            print(f"human (Nick): Elo {r.elo:.1f} ± {r.elo_sd:.1f} "
+                  f"(95% bootstrap {r.boot_low95:.0f}..{r.boot_high95:.0f}); "
+                  f"record {rec.get('wins', 0)}W-{rec.get('losses', 0)}L-{rec.get('draws', 0)}D "
+                  f"over {rec.get('games', 0)} games (seat0 {rec.get('as_seat0', 0)}, seat1 {rec.get('as_seat1', 0)})")
+        else:
+            print(f"human (Nick): no rated games in {h.get('dir')}")
+        print("human games: " + json.dumps({k: h[k] for k in ("dir", "files", "used", "skipped", "opponents") if k in h},
+                                          default=str))
     print(f"wrote {png}")
     return 0
 

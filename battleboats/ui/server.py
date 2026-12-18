@@ -10,7 +10,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from battleboats.llm.openrouter import INKLING_MODEL_ID
@@ -27,9 +27,56 @@ _BACKEND = "auto"
 
 
 def list_checkpoints(root: Path) -> List[Path]:
-    if not root.exists():
-        return []
-    return sorted(p for p in root.rglob("*.pt") if p.is_file())
+    """Checkpoints under root (usually runs) plus released checkpoints in a
+    sibling releases/ dir, if any."""
+    found: List[Path] = []
+    if root.exists():
+        found.extend(p for p in root.rglob("*.pt") if p.is_file())
+    releases = Path(root).resolve().parent / "releases"
+    if releases.is_dir():
+        found.extend(p for p in releases.rglob("*.pt") if p.is_file())
+    return sorted(set(found))
+
+
+def _is_training_state(p: Path) -> bool:
+    return p.name in ("state.pt", "optimizer.pt") or p.name.startswith("state_")
+
+
+def featured_checkpoints(root: Path, ckpts: Optional[List[Path]] = None) -> List[Tuple[str, Path]]:
+    """Short list of the checkpoints worth playing: each league run's best.pt
+    (newest first) and released checkpoints. Returns (label, path)."""
+    ckpts = list_checkpoints(root) if ckpts is None else ckpts
+    out: List[Tuple[str, Path]] = []
+    bests = [
+        p for p in ckpts
+        if p.name == "best.pt" and p.parent.name == "league" and p.parent.parent.parent.name.startswith("league") and "smoke" not in p.parent.parent.parent.name
+    ]
+    bests.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in bests:
+        run = p.parent.parent.parent.name
+        stamp = p.parent.parent.name
+        label = f"{run} best"
+        bj = p.parent / "best.json"
+        try:
+            upd = json.loads(bj.read_text()).get("update")
+            if upd is not None:
+                label += f" (u{int(upd)})"
+        except (OSError, ValueError):
+            pass
+        out.append((f"{label} [{stamp}]", p))
+    for p in ckpts:
+        if "releases" in p.parts:
+            out.append((f"release {p.parent.name}: {p.name}", p))
+    return out
+
+
+def default_checkpoint(root: Path, ckpts: Optional[List[Path]] = None) -> str:
+    featured = featured_checkpoints(root, ckpts)
+    if featured:
+        return str(featured[0][1])
+    ckpts = list_checkpoints(root) if ckpts is None else ckpts
+    usable = [p for p in ckpts if not _is_training_state(p)]
+    return str(usable[-1]) if usable else ""
 
 
 def _page(body: str) -> bytes:
@@ -52,9 +99,26 @@ a {{ color: #38bdf8; }}
 
 
 def _index(error: str = "") -> bytes:
-    ckpts = list_checkpoints(_CHECKPOINT_DIR)
+    ckpts = [p for p in list_checkpoints(_CHECKPOINT_DIR) if not _is_training_state(p)]
+    featured = featured_checkpoints(_CHECKPOINT_DIR, ckpts)
+    featured_paths = {str(p) for _, p in featured}
     ckpt_options = "".join(
-        f'<option value="{html.escape(str(p))}"></option>' for p in ckpts
+        f'<option value="{html.escape(str(p))}">{html.escape(lbl)}</option>' for lbl, p in featured
+    ) + "".join(
+        f'<option value="{html.escape(str(p))}"></option>' for p in ckpts if str(p) not in featured_paths
+    )
+    items = []
+    for lbl, p in featured:
+        pv = html.escape(str(p)).replace("'", "&#39;")
+        items.append(
+            '<li><a href="#" onclick="pickCkpt(this);return false;" data-path="' + pv + '">'
+            + html.escape(lbl) + "</a> <code>" + html.escape(str(p)) + "</code></li>"
+        )
+    featured_html = (
+        "<p>Quick pick:</p><ul>" + "".join(items) + "</ul>"
+        "<script>function pickCkpt(a){document.getElementsByName('checkpoint')[0].value=a.dataset.path;"
+        "document.querySelector('input[name=opponent][value=checkpoint]').checked=true;}</script>"
+        if items else ""
     )
     map_options_html = []
     for opt in list_map_options():
@@ -62,7 +126,7 @@ def _index(error: str = "") -> bytes:
         lbl = html.escape(opt["label"])
         map_options_html.append(f'<option value="{val}">{lbl}</option>')
     err = f'<p class="err">{html.escape(error)}</p>' if error else ""
-    default_ckpt = str(ckpts[-1]) if ckpts else ""
+    default_ckpt = default_checkpoint(_CHECKPOINT_DIR, ckpts)
     resume_link = (
         '<p><a href="/play">Return to current game</a></p>'
         if _SESSION is not None
@@ -71,12 +135,12 @@ def _index(error: str = "") -> bytes:
     body = f"""{err}{resume_link}
 <form method="post" action="/start">
 <label>Opponent</label>
-<label><input type="radio" name="opponent" value="tactical" checked> Tactical (fog of war) — scripted agent limited to what it can see</label>
+<label><input type="radio" name="opponent" value="checkpoint" checked> Trained checkpoint</label>
+<label><input type="radio" name="opponent" value="tactical"> Tactical (fog of war) — scripted agent limited to what it can see</label>
 <label><input type="radio" name="opponent" value="scripted_agent"> Scripted agent (fog of war) — doctrine-driven, limited to what it can see</label>
 <label><input type="radio" name="opponent" value="inkling"> Inkling (OpenRouter, high thinking)</label>
 <label><input type="radio" name="opponent" value="llm"> LLM (OpenRouter, choose a model)</label>
 <label><input type="radio" name="opponent" value="random"> Random</label>
-<label><input type="radio" name="opponent" value="checkpoint"> Trained checkpoint</label>
 <label>LLM model (OpenRouter id; default is the Inkling flagship)</label>
 <input name="llm_model" value="{html.escape(INKLING_MODEL_ID)}" size="58">
 <label>Reasoning
@@ -90,15 +154,17 @@ def _index(error: str = "") -> bytes:
   </select>
 </label>
 <label>Checkpoint path (optional unless Checkpoint selected)</label>
-<input name="checkpoint" list="ckpts" value="{html.escape(default_ckpt)}" size="58">
+<input name="checkpoint" list="ckpts" value="{html.escape(default_ckpt)}" size="80">
 <datalist id="ckpts">{ckpt_options}</datalist>
+{featured_html}
 <label>Map (from map pool or presets)</label>
 <select name="map">{''.join(map_options_html)}</select>
 <label>Your side</label>
-<label><input type="radio" name="human_side" value="0" checked> Player 0 (first)</label>
-<label><input type="radio" name="human_side" value="1"> Player 1</label>
+<label><input type="radio" name="human_side" value="random" checked> Random seat (fair for Elo)</label>
+<label><input type="radio" name="human_side" value="0"> Player 0 (first)</label>
+<label><input type="radio" name="human_side" value="1"> Player 1 (second)</label>
 <div class="row">
-<label>Seed <input name="seed" type="number" value="0"></label>
+<label>Seed (blank or "random" = fresh random seed) <input name="seed" placeholder="random" value=""></label>
 <label>Max turns (blank = auto) <input name="max_turns" type="number" placeholder="auto" min="5" max="500"></label>
 </div>
 <button type="submit">Start game</button>
@@ -118,9 +184,10 @@ def _int_or_none(val: str) -> Optional[int]:
 
 def _start_from_params(params: dict) -> PlaySession:
     global _SESSION
-    opponent = str(params.get("opponent", "tactical")).strip()
-    human_side = int(params.get("human_side", 0))
-    seed = int(params.get("seed", 0))
+    opponent = str(params.get("opponent", "checkpoint")).strip()
+    # Missing seat/seed (e.g. blank form fields) means random, matching the form defaults.
+    human_side = params.get("human_side", "random")
+    seed = params.get("seed", "random")
     max_turns_raw = params.get("max_turns", "")
     max_turns = _int_or_none(max_turns_raw) if max_turns_raw is not None else None
     map_spec = params.get("map")
