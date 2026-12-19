@@ -40,7 +40,7 @@ from battleboats.core.actions import (
     MoveAction,
 )
 from battleboats.backend_select import make_engine, resolve_backend
-from battleboats.core.gameEngine import CASH_PER_MATERIAL
+from battleboats.core.gameEngine import CASH_PER_MATERIAL, MERCHANT_CAPACITY
 from battleboats.core.shipyard.ship_data import BASE_STATS, PORT, spot_distance
 from battleboats.core.shipyard.ship_type import ShipType
 from battleboats.llm.openrouter import (
@@ -75,6 +75,7 @@ from battleboats.ui.game_log import (
     weights_sha256,
 )
 from battleboats.llm.prompt import build_view
+from battleboats.ui import merchant_routes as merchant_routes
 from battleboats.ui.maps import ResolvedMap, resolve_map
 
 Pos = Tuple[int, int]
@@ -188,6 +189,8 @@ class PlaySession:
         self.entries: List[dict] = []
         self.recent_opponent_moves: List[dict] = []
         self.recent_combat: List[dict] = []
+        self.merchant_routes: Dict[int, Pos] = {}
+        self._route_executing = False
         self.error = ""
         self.lock = threading.RLock()
         self.thinking = False
@@ -269,6 +272,7 @@ class PlaySession:
             kind="info",
         )
         self._play_opponent_until_human()
+        self._on_human_turn_ready()
         if self.over:
             self._finalize_log(complete=True)
 
@@ -324,11 +328,15 @@ class PlaySession:
             return
         action = legal[index]
         if isinstance(action, EndTurnAction):
+            self._execute_merchant_routes()
             self.recent_opponent_moves = []
             self.recent_combat = []
+        else:
+            self._maybe_clear_route_for_action(action)
         self._apply(action, self.human_side)
         if not self.over and self.engine.current_player != self.human_side:
             self._play_opponent_until_human()
+            self._on_human_turn_ready()
 
     def apply_spec(self, spec: dict) -> None:
         """Apply a structured UI action payload."""
@@ -336,6 +344,19 @@ class PlaySession:
         if self.over:
             self.error = "Game is already over."
             return
+
+        kind = spec.get("type")
+        if kind == "set_route":
+            port = spec.get("port") or spec.get("target")
+            if port is None:
+                self.error = "Choose a friendly satellite port for the trade route."
+                return
+            self.set_merchant_route(int(spec["ship_id"]), (int(port[0]), int(port[1])))
+            return
+        if kind == "clear_route":
+            self.clear_merchant_route(int(spec["ship_id"]), reason="manual")
+            return
+
         if self.thinking:
             self.error = "Wait — the opponent is still thinking."
             return
@@ -347,7 +368,10 @@ class PlaySession:
             self.apply(int(spec["index"]))
             return
 
-        kind = spec.get("type")
+        if kind == "run_routes":
+            self._execute_merchant_routes()
+            return
+
         if kind == "end_turn":
             legal = self.legal()
             for i, a in enumerate(legal):
@@ -511,6 +535,8 @@ class PlaySession:
         if ship is None or ship.owner != self.human_side:
             self.error = f"Ship #{ship_id} is not yours."
             return
+        if ship_id in self.merchant_routes and not self._route_executing:
+            self.clear_merchant_route(ship_id, reason="override")
         if ship.bought_this_turn:
             self.error = "Ships bought this turn cannot act until next turn."
             return
@@ -566,6 +592,219 @@ class PlaySession:
                 self._add_log(f"Movement stopped: enemy spotted blocking {nxt}!", kind="spot")
                 break
             self._apply(MoveAction(ship_id, nxt), self.human_side)
+
+    def set_merchant_route(self, ship_id: int, port: Pos) -> None:
+        """Assign or reassign a merchant to shuttle between ``port`` and home."""
+        self.error = ""
+        err = merchant_routes.validate_assignment(
+            self.engine, self.human_side, ship_id, port
+        )
+        if err:
+            self.error = err
+            return
+        port = (int(port[0]), int(port[1]))
+        self.merchant_routes[int(ship_id)] = port
+        home = tuple(self.engine.players[self.human_side].home_port)
+        self._add_log(
+            f"You: Assigned AK #{ship_id} to trade route {port} ↔ home {home}.",
+            kind="info",
+        )
+        if (
+            not self.over
+            and not self.thinking
+            and self.engine.current_player == self.human_side
+        ):
+            self._route_executing = True
+            try:
+                self._execute_one_merchant_route(int(ship_id))
+            finally:
+                self._route_executing = False
+
+    def clear_merchant_route(
+        self,
+        ship_id: int,
+        *,
+        reason: str = "manual",
+        notice: Optional[str] = None,
+    ) -> None:
+        """Drop a merchant route. Safe if the ship or route is already gone."""
+        self.error = ""
+        ship_id = int(ship_id)
+        had = ship_id in self.merchant_routes
+        self.merchant_routes.pop(ship_id, None)
+        if not had:
+            return
+        if notice:
+            self._add_log(notice, kind="info")
+            return
+        if reason == "override":
+            self._add_log(
+                f"You: Manual order cancelled the trade route for AK #{ship_id}.",
+                kind="info",
+            )
+        else:
+            self._add_log(f"You: Cleared trade route for AK #{ship_id}.", kind="info")
+
+    def _maybe_clear_route_for_action(self, action: Action) -> None:
+        if self._route_executing:
+            return
+        ship_id: Optional[int] = None
+        if isinstance(action, MoveAction):
+            ship_id = action.ship_id
+        elif isinstance(action, (MerchantLoadAction, MerchantUnloadAction)):
+            ship_id = action.merchant_id
+        if ship_id is not None and ship_id in self.merchant_routes:
+            self.clear_merchant_route(ship_id, reason="override")
+
+    def _sync_merchant_routes(self) -> None:
+        """Clear routes whose merchant is gone or whose satellite was lost."""
+        for ship_id, port in list(self.merchant_routes.items()):
+            reason = merchant_routes.invalid_route_reason(
+                self.engine, self.human_side, ship_id, port
+            )
+            if reason:
+                self.clear_merchant_route(ship_id, notice=reason)
+
+    def _on_human_turn_ready(self) -> None:
+        """Start-of-turn route bookkeeping and automatic legal merchant actions."""
+        if self.over or self.thinking:
+            return
+        if self.engine.current_player != self.human_side:
+            return
+        self._sync_merchant_routes()
+        self._execute_merchant_routes()
+
+    def _execute_merchant_routes(self) -> None:
+        if self.over or self.thinking:
+            return
+        if self.engine.current_player != self.human_side:
+            return
+        self._sync_merchant_routes()
+        if not self.merchant_routes:
+            return
+        self._route_executing = True
+        try:
+            for ship_id in sorted(self.merchant_routes):
+                self._execute_one_merchant_route(ship_id)
+                if self.over:
+                    break
+        finally:
+            self._route_executing = False
+
+    def _execute_one_merchant_route(self, ship_id: int) -> None:
+        """Run one routed merchant through this turn's remaining legal actions."""
+        assigned = self.merchant_routes.get(ship_id)
+        if assigned is None:
+            return
+        ship = self.engine.ships.get(ship_id)
+        if ship is None:
+            self._sync_merchant_routes()
+            return
+        max_steps = int(ship.stats.speed) + 4
+        acted = False
+        paused = False
+        for _ in range(max_steps):
+            if self.over or self.engine.current_player != self.human_side:
+                return
+            reason = merchant_routes.invalid_route_reason(
+                self.engine, self.human_side, ship_id, assigned
+            )
+            if reason:
+                self.clear_merchant_route(ship_id, notice=reason)
+                return
+            ship = self.engine.ships[ship_id]
+            before = (tuple(ship.position), int(ship.cargo), int(ship.tiles_moved_this_turn))
+            blocked = merchant_routes.known_blocked_water(self.engine, self.human_side)
+            action, phase = merchant_routes.next_route_action(
+                self.engine, self.human_side, ship_id, assigned, blocked
+            )
+            if action is None:
+                if not acted:
+                    self._log_route_wait(ship_id, assigned, phase)
+                return
+            legal = self.engine.enumerate_legal(self.human_side)
+            if action not in legal:
+                self.engine._refresh_sightings()
+                blocked = merchant_routes.known_blocked_water(self.engine, self.human_side)
+                action, phase = merchant_routes.next_route_action(
+                    self.engine, self.human_side, ship_id, assigned, blocked
+                )
+                legal = self.engine.enumerate_legal(self.human_side)
+                if action is None or action not in legal:
+                    if not paused:
+                        self._add_log(
+                            f"Route paused: AK #{ship_id} path is blocked.",
+                            kind="spot",
+                        )
+                        paused = True
+                    return
+            self._apply(action, self.human_side)
+            acted = True
+            ship_after = self.engine.ships.get(ship_id)
+            if ship_after is None:
+                self._sync_merchant_routes()
+                return
+            after = (
+                tuple(ship_after.position),
+                int(ship_after.cargo),
+                int(ship_after.tiles_moved_this_turn),
+            )
+            if after == before:
+                self._add_log(
+                    f"Route paused: AK #{ship_id} made no progress.",
+                    kind="info",
+                )
+                return
+        self._add_log(
+            f"Route paused: AK #{ship_id} hit the per-turn action cap.",
+            kind="info",
+        )
+
+    def _log_route_wait(self, ship_id: int, assigned: Pos, phase: str) -> None:
+        ship = self.engine.ships.get(ship_id)
+        if ship is None:
+            return
+        if phase in ("spent", "unloading", "loading", "to_home", "to_port"):
+            return
+        target = merchant_routes.route_target_port(
+            self.engine, self.human_side, ship, assigned
+        )
+        if phase == "waiting" and merchant_routes.is_docked(
+            self.engine, tuple(ship.position), assigned
+        ) and int(ship.cargo) == 0:
+            self._add_log(
+                f"Route: AK #{ship_id} waiting at {assigned} for cargo.",
+                kind="info",
+            )
+            return
+        if phase == "waiting":
+            self._add_log(
+                f"Route paused: AK #{ship_id} has no known path to {target}.",
+                kind="info",
+            )
+
+    def _route_state_for_ship(self, ship) -> Optional[dict]:
+        assigned = self.merchant_routes.get(ship.id)
+        if assigned is None:
+            return None
+        home = tuple(self.engine.players[self.human_side].home_port)
+        blocked = merchant_routes.known_blocked_water(self.engine, self.human_side)
+        target = merchant_routes.route_target_port(
+            self.engine, self.human_side, ship, assigned
+        )
+        return {
+            "port": [assigned[0], assigned[1]],
+            "home": [home[0], home[1]],
+            "target": [target[0], target[1]],
+            "phase": merchant_routes.route_phase(
+                self.engine, self.human_side, ship, assigned
+            ),
+            "path": merchant_routes.preview_path(
+                self.engine, self.human_side, ship, assigned, blocked
+            ),
+            "cargo": int(ship.cargo),
+            "capacity": int(MERCHANT_CAPACITY),
+        }
 
     def board_cells(self) -> List[List[dict]]:
         """Rows from high y to low y, so (0, 0) sits at the bottom-left."""
@@ -711,6 +950,7 @@ class PlaySession:
 
     def to_state_dict(self) -> dict:
         """Complete fog-of-war-safe state snapshot for the Canvas UI."""
+        self._sync_merchant_routes()
         engine = self.engine
         me_id = self.human_side
         me = engine.players[me_id]
@@ -868,6 +1108,7 @@ class PlaySession:
                     "spot_surface": int(spot_distance(ship.type, ShipType.CARRIER)),
                     "spot_sub": int(spot_distance(ship.type, ShipType.SUBMARINE)),
                     "spot_port": int(spot_distance(ship.type, PORT)),
+                    "route": self._route_state_for_ship(ship),
                 }
             )
 
@@ -949,6 +1190,13 @@ class PlaySession:
             "enemy_ships": enemy_ships,
             "ship_catalog": ship_catalog,
             "legal_actions": legal_records,
+            "merchant_routes": [
+                {
+                    "ship_id": sid,
+                    "port": [port[0], port[1]],
+                }
+                for sid, port in sorted(self.merchant_routes.items())
+            ],
             "log": self.entries[-60:],
             "recent_opponent_moves": self.recent_opponent_moves,
             "recent_combat": self.recent_combat,
@@ -1154,6 +1402,16 @@ class PlaySession:
   }}
   .log-llm {{ color: #7dd3fc; }}
   .log-error {{ color: #f87171; font-weight: 600; }}
+  .route-pill {{
+    display: inline-block;
+    background: #134e4a;
+    color: #99f6e4;
+    border: 1px solid #2dd4bf;
+    border-radius: 999px;
+    padding: 0.05rem 0.45rem;
+    font-size: 11px;
+    font-weight: 700;
+  }}
 </style>
 </head>
 <body>
@@ -1187,7 +1445,7 @@ class PlaySession:
 <div class="workspace">
   <div class="board-wrap">
     <canvas id="board"></canvas>
-    <div id="hoverInfo" class="legend">Click a friendly ship to move/attack, or a friendly port to buy ships. Keys: Arrows/WASD move, Tab next ship, E end turn.</div>
+    <div id="hoverInfo" class="legend">Click a friendly ship to move/attack, or a friendly port to buy ships. Keys: Arrows/WASD move, Tab next ship, E end turn. Select a merchant and use Set Route to automate cargo runs.</div>
     <div class="legend">
       <strong>Legend:</strong>
       Blue = your ships · Gold outline = your ports (H home, P satellite) ·
@@ -1195,6 +1453,7 @@ class PlaySession:
       Unsighted enemy ports appear as land.<br>
       Fog of war: dark tiles = outside all your vision · medium-dim tiles = only very visible targets (e.g. ports/carriers) could be seen · light corner hatch = surface ships visible but enemy subs hidden. Full board is revealed when the game ends.
       Codes: CV Carrier, BB Battleship, CA Cruiser, DD Destroyer, SS Submarine, AK Merchant, LC Landing, CB Builder.
+      Routed merchants show a teal R badge; select or hover one to see its path. Manual orders or Clear Route cancel automation.
     </div>
   </div>
 
@@ -1224,6 +1483,7 @@ const INITIAL_STATE = {state_json};
   let selectedShipId = null;
   let selectedPortKey = null;
   let hoverTile = null;
+  let routePickShipId = null;
   let busy = false;
   let pollTimer = null;
   let cellSize = 36;
@@ -1262,6 +1522,28 @@ const INITIAL_STATE = {state_json};
   function selectedShip() {{
     if (selectedShipId === null) return null;
     return state.own_ships.find(s => s.id === selectedShipId) || null;
+  }}
+
+  function satellitePorts() {{
+    return (state.own_ports || []).filter(p => !p.is_home);
+  }}
+
+  function drawRoutePath(path, h) {{
+    if (!path || path.length < 2) return;
+    ctx.save();
+    ctx.strokeStyle = "rgba(45, 212, 191, 0.92)";
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    for (let i = 0; i < path.length; i++) {{
+      const [px, py] = gridToCanvas(path[i][0], path[i][1], h);
+      const cx = px + cellSize / 2;
+      const cy = py + cellSize / 2;
+      if (i === 0) ctx.moveTo(cx, cy);
+      else ctx.lineTo(cx, cy);
+    }}
+    ctx.stroke();
+    ctx.restore();
   }}
 
   function syncSelections() {{
@@ -1486,6 +1768,32 @@ const INITIAL_STATE = {state_json};
       }}
     }}
 
+    const hoverOwn = hoverTile ? state.own_ships.find(s => posKey(s.pos) === posKey(hoverTile)) : null;
+    const routeShip = (ship && ship.route) ? ship : ((hoverOwn && hoverOwn.route) ? hoverOwn : null);
+    if (routeShip && routeShip.route) {{
+      drawRoutePath(routeShip.route.path, h);
+      const t = routeShip.route.target;
+      if (t) {{
+        const [tx, ty] = gridToCanvas(t[0], t[1], h);
+        ctx.save();
+        ctx.strokeStyle = "#2dd4bf";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(tx + 3, ty + 3, cellSize - 6, cellSize - 6);
+        ctx.restore();
+      }}
+    }}
+    if (routePickShipId !== null) {{
+      for (const p of satellitePorts()) {{
+        const [px, py] = gridToCanvas(p.pos[0], p.pos[1], h);
+        ctx.save();
+        ctx.strokeStyle = "#2dd4bf";
+        ctx.lineWidth = 3;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(px + 2, py + 2, cellSize - 4, cellSize - 4);
+        ctx.restore();
+      }}
+    }}
+
     // Visible opponent move trails
     for (const mv of state.recent_opponent_moves) {{
       if (mv.kind === "move" && mv.from && mv.to) {{
@@ -1558,7 +1866,24 @@ const INITIAL_STATE = {state_json};
       const fill = isSel ? "#0284c7" : (ready ? "#1d4ed8" : "#1e3a5f");
       const stroke = isSel ? "#ffd400" : (ready ? "#7dd3fc" : "#475569");
       const badge = os.bought_this_turn ? "N" : (os.cargo > 0 ? String(os.cargo) : "");
-      drawShipBadge(cx, cy, os.code, fill, stroke, os.bought_this_turn ? 0.65 : 1.0, badge);
+      drawShipBadge(cx, cy, os.code, fill, os.route ? "#2dd4bf" : stroke, os.bought_this_turn ? 0.65 : 1.0, badge);
+      if (os.route) {{
+        ctx.save();
+        ctx.fillStyle = "#134e4a";
+        ctx.strokeStyle = "#2dd4bf";
+        ctx.lineWidth = 1.5;
+        const rr = Math.max(6, cellSize * 0.18);
+        ctx.beginPath();
+        ctx.arc(cx - cellSize * 0.28, cy + cellSize * 0.28, rr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#99f6e4";
+        ctx.font = "bold " + Math.max(8, Math.floor(cellSize * 0.22)) + "px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("R", cx - cellSize * 0.28, cy + cellSize * 0.28);
+        ctx.restore();
+      }}
       if (isSel) {{
         ctx.strokeStyle = "#ffd400";
         ctx.lineWidth = 2.5;
@@ -1655,8 +1980,40 @@ const INITIAL_STATE = {state_json};
       '<span class="k">Spotting</span><span>Surface ' + ship.spot_surface + ' · Sub ' + ship.spot_sub + ' · Port ' + ship.spot_port + '</span>';
     if (ship.type === "Merchant") {{
       html += '<span class="k">Cargo</span><span>' + ship.cargo + ' / 100</span>';
+      if (ship.route) {{
+        html += '<span class="k">Route</span><span><span class="route-pill">R</span> Port (' +
+          ship.route.port[0] + ',' + ship.route.port[1] + ') ↔ Home (' +
+          ship.route.home[0] + ',' + ship.route.home[1] + ')</span>';
+        html += '<span class="k">Going to</span><span>(' + ship.route.target[0] + ',' + ship.route.target[1] +
+          ') · ' + ship.route.phase.replace('_', ' ') + '</span>';
+      }} else {{
+        html += '<span class="k">Route</span><span class="muted">None</span>';
+      }}
     }}
     html += '</div>';
+
+    if (ship.type === "Merchant") {{
+      html += '<div class="act-list">';
+      if (routePickShipId === ship.id) {{
+        html += '<p class="muted">Click a friendly satellite port on the map, or pick one below.</p>';
+        for (const p of satellitePorts()) {{
+          html += '<button class="primary" data-set-route="' + p.pos[0] + ',' + p.pos[1] + '">Route via (' +
+            p.pos[0] + ',' + p.pos[1] + ')</button>';
+        }}
+        if (satellitePorts().length === 0) {{
+          html += '<p class="muted">No satellite ports available.</p>';
+        }}
+        html += '<button data-cancel-route-pick="1">Cancel</button>';
+      }} else {{
+        html += '<button class="primary" data-route-pick="' + ship.id + '">' +
+          (ship.route ? 'Reassign Route' : 'Set Route') + '</button>';
+        if (ship.route) {{
+          html += '<button class="danger" data-clear-route="' + ship.id + '">Clear Route</button>';
+        }}
+        html += '<button data-run-routes="1">Run Routes Now</button>';
+      }}
+      html += '</div>';
+    }}
 
     if (ship.attack_targets.length > 0 || ship.special_actions.length > 0) {{
       html += '<div class="act-list">';
@@ -1672,6 +2029,35 @@ const INITIAL_STATE = {state_json};
     body.innerHTML = html;
     body.querySelectorAll("button[data-act-index]").forEach(btn => {{
       btn.addEventListener("click", () => sendAction({{ index: Number(btn.dataset.actIndex) }}));
+    }});
+    body.querySelectorAll("button[data-route-pick]").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        routePickShipId = Number(btn.dataset.routePick);
+        render();
+      }});
+    }});
+    body.querySelectorAll("button[data-cancel-route-pick]").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        routePickShipId = null;
+        render();
+      }});
+    }});
+    body.querySelectorAll("button[data-set-route]").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        const parts = btn.dataset.setRoute.split(",");
+        const sid = routePickShipId !== null ? routePickShipId : selectedShipId;
+        routePickShipId = null;
+        sendAction({{ type: "set_route", ship_id: sid, port: [Number(parts[0]), Number(parts[1])] }});
+      }});
+    }});
+    body.querySelectorAll("button[data-clear-route]").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        routePickShipId = null;
+        sendAction({{ type: "clear_route", ship_id: Number(btn.dataset.clearRoute) }});
+      }});
+    }});
+    body.querySelectorAll("button[data-run-routes]").forEach(btn => {{
+      btn.addEventListener("click", () => sendAction({{ type: "run_routes" }}));
     }});
   }}
 
@@ -1739,9 +2125,20 @@ const INITIAL_STATE = {state_json};
     if (!pos) return;
     const key = posKey(pos);
 
+    if (routePickShipId !== null) {{
+      const pickPort = state.own_ports.find(p => posKey(p.pos) === key && !p.is_home);
+      if (pickPort) {{
+        const sid = routePickShipId;
+        routePickShipId = null;
+        sendAction({{ type: "set_route", ship_id: sid, port: pickPort.pos }});
+        return;
+      }}
+    }}
+
     const ownShip = state.own_ships.find(s => posKey(s.pos) === key);
     if (ownShip) {{
       selectedShipId = ownShip.id;
+      routePickShipId = null;
       render();
       return;
     }}
@@ -1789,7 +2186,10 @@ const INITIAL_STATE = {state_json};
     const parts = ["(" + pos[0] + "," + pos[1] + ")"];
     parts.push(state.terrain[pos[1]][pos[0]] === 1 ? "Land" : "Water");
     const os = state.own_ships.find(s => posKey(s.pos) === key);
-    if (os) parts.push("Your " + os.type + " #" + os.id + " (moves " + os.moves_left + "/" + os.speed + ")");
+    if (os) {{
+      parts.push("Your " + os.type + " #" + os.id + " (moves " + os.moves_left + "/" + os.speed + ")");
+      if (os.route) parts.push("Route → (" + os.route.target[0] + "," + os.route.target[1] + ") cargo " + os.cargo);
+    }}
     const es = state.enemy_ships.find(s => posKey(s.pos) === key);
     if (es) parts.push((es.fresh ? "Enemy " : "Last seen ") + es.type + " #" + es.id + (es.fresh ? "" : " (turn " + es.turn_seen + ")"));
     const op = state.own_ports.find(p => posKey(p.pos) === key);
@@ -1831,6 +2231,7 @@ const INITIAL_STATE = {state_json};
     }}
     if (ev.key === "Escape") {{
       selectedShipId = null;
+      routePickShipId = null;
       render();
       return;
     }}
@@ -2298,6 +2699,7 @@ const INITIAL_STATE = {state_json};
                 self.thinking = False
                 self.thinking_message = ""
                 self.thinking_started = None
+                self._on_human_turn_ready()
 
     def _play_opponent_until_human(self) -> None:
         if self._uses_llm():
