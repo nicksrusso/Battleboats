@@ -1,0 +1,33 @@
+# Canonicalized (canonicalize_x=True) BALANCED_ADAPTIVE plan-head BC clone, the warmstart + anchor for league_ba_v0.3.0.
+# Data: the v0.6.0 BALANCED_ADAPTIVE harvest + DAgger iter1/iter2 rows, converted offline from absolute to
+# left-to-right canonical encoding (x mirrored when own home is on the right half, token groups re-sorted,
+# asset/attack indices remapped, East/West move + build_port labels swapped). 228 of 1,911,142 rows dropped:
+# attack labels on an enemy sighting that shares its tile with another (id tie-break not recoverable).
+# Scripted-teacher dagger script cannot emit canonical rows for a teacher-only harvest, so no re-harvest.
+# Same schedule as bc_clone_plan_balanced_adaptive_v0.6.0 training: BC 6 ep lr 1e-3, then 2 ep + 2 ep lr 5e-4 on aggregates.
+# No scripted-opponent eval.
+name: bc_clone_plan_balanced_adaptive_canon_v0.3.0
+description: canonicalized BA plan-head BC from offline-converted v0.6.0 BA data (harvest + iter1 + iter2); 6 ep + 2 ep + 2 ep
+seeds:
+  train: 0
+steps:
+  - name: agg_iter1
+    cmd: ["python", "scripts/build_bc_aggregate.py", "--base", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/harvest", "--base-train-games", "400", "--extra", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/iter1", "--out", "{run_dir}/agg_iter1"]
+    done_if: "{run_dir}/agg_iter1/split.json"
+  - name: agg_iter2
+    cmd: ["python", "scripts/build_bc_aggregate.py", "--base", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/harvest", "--base-train-games", "400", "--extra", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/iter1", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/iter2", "--out", "{run_dir}/agg_iter2"]
+    done_if: "{run_dir}/agg_iter2/split.json"
+  - name: train_bc
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{repo}/runs/bc_clone_plan_balanced_adaptive_canon_v0.3.0/data/harvest", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_bc", "--max-train-rows", "450000", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "6", "--batch-size", "64", "--lr", "1e-3", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--canonicalize-x", "--source-tag", "v0.3.0-bc-BALANCED_ADAPTIVE-canon-plan-bc", "--save-dir", "{run_dir}/train_bc"]
+    done_if: "{run_dir}/train_bc/metrics.json"
+    gpu: true
+  - name: train_iter1
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{run_dir}/agg_iter1", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_iter1", "--max-train-rows", "0", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "2", "--batch-size", "64", "--lr", "5e-4", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--canonicalize-x", "--source-tag", "v0.3.0-bc-BALANCED_ADAPTIVE-canon-plan-iter1", "--save-dir", "{run_dir}/train_iter1", "--init-checkpoint", "{run_dir}/train_bc/best.pt", "--start-epoch", "1"]
+    done_if: "{run_dir}/train_iter1/metrics.json"
+    gpu: true
+  - name: train_iter2
+    cmd: ["python", "scripts/train_tactical_bc.py", "--harvest", "{run_dir}/agg_iter2", "--compact", "--plan-head", "--row-mix", "natural", "--cache-dir", "{run_dir}/cache_iter2", "--max-train-rows", "0", "--max-val-rows", "16000", "--full-val-rows", "50000", "--epochs", "2", "--batch-size", "64", "--lr", "5e-4", "--vf-coef", "0.5", "--dropout", "0.1", "--device", "cuda", "--threads", "2", "--num-workers", "2", "--log-every", "2000", "--canonicalize-x", "--source-tag", "v0.3.0-bc-BALANCED_ADAPTIVE-canon-plan-iter2", "--save-dir", "{run_dir}/train_iter2", "--init-checkpoint", "{run_dir}/train_iter1/best.pt", "--start-epoch", "1"]
+    done_if: "{run_dir}/train_iter2/metrics.json"
+    gpu: true
+final_checkpoint: "{run_dir}/train_iter2/best.pt"
+metrics_file: "{run_dir}/train_iter2/metrics.json"
