@@ -62,16 +62,19 @@ column); $1$ is neutral, $>1$ favors the attacker, $<1$ penalizes it. Excerpt fr
 
 | atk ↓ \ def → | Carrier | Battleship | Cruiser | Destroyer | Submarine |
 |---|---|---|---|---|---|
-| **Carrier** | 1.0 | 1.5 | 1.0 | 0.75 | 1.0 |
-| **Battleship** | 1.0 | 1.0 | 1.5 | 1.0 | 0.75 |
-| **Cruiser** | 1.25 | 1.0 | 1.0 | 1.5 | 1.0 |
-| **Destroyer** | 1.25 | 1.0 | 1.0 | 1.0 | 2.0 |
-| **Submarine** | 3.0 | 4.0 | 2.0 | 0.5 | 1.0 |
+| **Carrier** | 1.0 | 1.5 | 1.0 | 0.75 | 0.4 |
+| **Battleship** | 1.0 | 1.0 | 1.5 | 1.0 | 0.3 |
+| **Cruiser** | 1.25 | 1.0 | 1.0 | 1.5 | 0.5 |
+| **Destroyer** | 1.25 | 1.0 | 1.0 | 1.0 | 3.0 |
+| **Submarine** | 4.0 | 5.0 | 3.0 | 1.0 | 1.0 |
 
 Non-combat types ($S=0$) need no modifier — they always die when attacked. Note
-the Submarine line: strong multipliers against capital ships (Carrier, Battleship)
-but $\times 0.5$ against a Destroyer, and the Destroyer's $\times 2$ against a
-Submarine ($x = 50\cdot2/50 = 2$, $P_{\text{kill}} = 0.8$ at $k=2$) — the Destroyer is the dedicated sub-hunter.
+the Submarine line: $\times 4/\times 5/\times 3$ against Carrier/Battleship/Cruiser
+($P_{\text{kill}} = 0.80$ at $k=2$) and $\times 1$ against a Destroyer or another
+Submarine ($P_{\text{kill}} = 0.50$). Against a Submarine the Destroyer is
+$\times 3$ ($x = 50\cdot 3/50 = 3$, $P_{\text{kill}} = 0.90$), while Carrier,
+Battleship, and Cruiser are $\times 0.4$, $\times 0.3$, and $\times 0.5$
+($P_{\text{kill}} \approx 0.39$, $0.36$, and $0.36$).
 
 ---
 
@@ -91,9 +94,9 @@ The detection radius $R(s, T)$ is read directly from
 column. Every pair over all ship types plus `Port` must be present; the loader
 raises if one is missing.
 
-**Asymmetry.** $R(s,T) \neq R(T,s)$ in general: a Destroyer spots a Submarine at
-3 while the Submarine spots the Destroyer at 2; a Submarine spots a Carrier at 4
-while the Carrier spots it at 2.
+**Asymmetry.** $R(s,T) \neq R(T,s)$ in general: a Submarine spots a Carrier at 4
+while the Carrier spots the Submarine at 1. Destroyers and Submarines mutually
+spot each other at 3. Every non-Destroyer ship and Port detects a Submarine at 1.
 
 **Fog of war (freshness).** Each refresh tick, a sighting is **fresh** if $T$ is
 currently within range of some unit in $\mathcal{U}(o)$; otherwise the last-known
@@ -124,11 +127,11 @@ Spotting distances $R(s, T)$, from [`visibilityMatrix.csv`](../battleboats/core/
 
 | spotter ↓ \ target → | Carrier | Battleship | Cruiser | Destroyer | Submarine | Landing | Merchant | Builder | Port |
 |---|---|---|---|---|---|---|---|---|---|
-| **Carrier** | 6 | 6 | 4 | 3 | 2 | 8 | 8 | 8 | 16 |
+| **Carrier** | 6 | 6 | 4 | 3 | 1 | 8 | 8 | 8 | 16 |
 | **Battleship** | 4 | 4 | 3 | 3 | 1 | 4 | 4 | 4 | 8 |
 | **Cruiser** | 4 | 4 | 3 | 3 | 1 | 6 | 6 | 6 | 12 |
 | **Destroyer** | 4 | 4 | 3 | 3 | 3 | 8 | 8 | 8 | 16 |
-| **Submarine** | 4 | 4 | 3 | 2 | 1 | 2 | 2 | 2 | 4 |
+| **Submarine** | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | **Landing** | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | **Merchant** | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | **Builder** | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
@@ -150,6 +153,6 @@ placeholders to tune.
 - **Strength vs. range vs. detection are independent axes.** A unit's ability to
   *win* a fight ($S$, $\mu$), to *reach* one (attack range, speed), and to *see*
   or *hide* (the spotting matrix $R$) are separate — e.g. the Submarine is a
-  stealthy brawler with poor reach that only a Destroyer spots before it is
-  seen, while the Carrier is a far-seeing, long-reaching, but matchup-vulnerable
-  capital ship.
+  stealthy brawler with poor reach that most hulls and ports spot only at 1,
+  while a Destroyer and another Submarine spot it at 3, and the Carrier is a
+  far-seeing, long-reaching, but matchup-vulnerable capital ship.

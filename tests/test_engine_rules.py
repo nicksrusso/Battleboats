@@ -5,8 +5,10 @@ from __future__ import annotations
 """Combat helpers moved out of the retired heuristic module."""
 
 
+import pytest
+
 from battleboats.core.combat import COMBAT_TYPES, MAT_LANDING_BONUS, pk, ship_value
-from battleboats.core.shipyard.ship_data import BASE_STATS
+from battleboats.core.shipyard.ship_data import BASE_STATS, attack_modifier
 from battleboats.core.shipyard.ship_type import ShipType
 
 
@@ -48,6 +50,44 @@ def test_ship_value_adds_type_bonus() -> None:
     assert ship_value(landing) == expected
 
 
+def test_submarine_attack_modifiers_and_kill_probabilities() -> None:
+    """Submarine combat matchups and P(kill) at the default kill_curve_k=2.0."""
+    sub_row = {
+        ShipType.CARRIER: 4.0,
+        ShipType.BATTLESHIP: 5.0,
+        ShipType.CRUISER: 3.0,
+        ShipType.DESTROYER: 1.0,
+        ShipType.SUBMARINE: 1.0,
+    }
+    vs_sub = {
+        ShipType.CARRIER: 0.4,
+        ShipType.BATTLESHIP: 0.3,
+        ShipType.CRUISER: 0.5,
+        ShipType.DESTROYER: 3.0,
+        ShipType.SUBMARINE: 1.0,
+    }
+    for defender, modifier in sub_row.items():
+        assert attack_modifier(ShipType.SUBMARINE, defender) == modifier
+    for attacker, modifier in vs_sub.items():
+        assert attack_modifier(attacker, ShipType.SUBMARINE) == modifier
+
+    # Unchanged combat-vs-combat cells stay at the previous table.
+    assert attack_modifier(ShipType.CARRIER, ShipType.BATTLESHIP) == 1.5
+    assert attack_modifier(ShipType.BATTLESHIP, ShipType.SUBMARINE) == 0.3
+    assert attack_modifier(ShipType.CRUISER, ShipType.DESTROYER) == 1.5
+
+    sub = _StandIn(ShipType.SUBMARINE)
+    for capital in (ShipType.CARRIER, ShipType.BATTLESHIP, ShipType.CRUISER):
+        assert pk(sub, _StandIn(capital), 2.0) == pytest.approx(0.80)
+    assert pk(sub, _StandIn(ShipType.DESTROYER), 2.0) == pytest.approx(0.50)
+    assert pk(sub, _StandIn(ShipType.SUBMARINE), 2.0) == pytest.approx(0.50)
+
+    assert pk(_StandIn(ShipType.DESTROYER), sub, 2.0) == pytest.approx(0.90)
+    assert pk(_StandIn(ShipType.CARRIER), sub, 2.0) == pytest.approx(0.3902439024390244)
+    assert pk(_StandIn(ShipType.BATTLESHIP), sub, 2.0) == pytest.approx(0.36)
+    assert pk(_StandIn(ShipType.CRUISER), sub, 2.0) == pytest.approx(0.36)
+
+
 # ---- from tests/test_spotting_matrix.py ----
 """Spotting matrix (config/visibilityMatrix.csv): loading, asymmetry, engine use."""
 import shutil
@@ -78,13 +118,27 @@ def test_matrix_loaded_for_every_pair() -> None:
     assert set(SPOT_MATRIX) == set(SPOT_KEYS)
     # Nick's warship block, read straight from the CSV.
     assert spot_distance(ShipType.CARRIER, ShipType.CARRIER) == 6
-    assert spot_distance(ShipType.CARRIER, ShipType.SUBMARINE) == 2
+    assert spot_distance(ShipType.CARRIER, ShipType.SUBMARINE) == 1
     assert spot_distance(ShipType.BATTLESHIP, ShipType.SUBMARINE) == 1
+    for spotter in (
+        ShipType.CARRIER,
+        ShipType.BATTLESHIP,
+        ShipType.CRUISER,
+        ShipType.SUBMARINE,
+        ShipType.LANDING,
+        ShipType.MERCHANT,
+        ShipType.BUILDER,
+        PORT,
+    ):
+        assert spot_distance(spotter, ShipType.SUBMARINE) == 1
+    assert spot_distance(ShipType.DESTROYER, ShipType.SUBMARINE) == 3
 
 
 def test_matrix_is_asymmetric() -> None:
     assert spot_distance(ShipType.DESTROYER, ShipType.SUBMARINE) == 3
-    assert spot_distance(ShipType.SUBMARINE, ShipType.DESTROYER) == 2
+    assert spot_distance(ShipType.SUBMARINE, ShipType.DESTROYER) == 3
+    assert spot_distance(ShipType.SUBMARINE, ShipType.CARRIER) == 4
+    assert spot_distance(ShipType.CARRIER, ShipType.SUBMARINE) == 1
 
 
 def test_stats_no_longer_carry_coefficients() -> None:
@@ -121,7 +175,7 @@ def test_engine_detection_matches_matrix(distance: int) -> None:
     assert dd_sees == (distance <= spot_distance(ShipType.DESTROYER, ShipType.SUBMARINE))
     assert sub_sees == (distance <= spot_distance(ShipType.SUBMARINE, ShipType.DESTROYER))
     assert engine._detection_distance(dd, sub) == 3
-    assert engine._detection_distance(sub, dd) == 2
+    assert engine._detection_distance(sub, dd) == 3
 
 
 def test_engine_detection_routes_every_ship_pair_through_matrix() -> None:

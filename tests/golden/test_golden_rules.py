@@ -64,15 +64,33 @@ def test_rule_constants_and_ship_stats(backend: EngineBackend) -> None:
 
 
 def test_attack_modifiers_and_spot_matrix_asymmetry(backend: EngineBackend) -> None:
-    assert backend.attack_modifier("Destroyer", "Submarine") == 2.0
-    assert backend.attack_modifier("Submarine", "Destroyer") == 0.5
-    assert backend.attack_modifier("Submarine", "Battleship") == 4.0
+    assert backend.attack_modifier("Destroyer", "Submarine") == 3.0
+    assert backend.attack_modifier("Submarine", "Destroyer") == 1.0
+    assert backend.attack_modifier("Submarine", "Carrier") == 4.0
+    assert backend.attack_modifier("Submarine", "Battleship") == 5.0
+    assert backend.attack_modifier("Submarine", "Cruiser") == 3.0
+    assert backend.attack_modifier("Submarine", "Submarine") == 1.0
+    assert backend.attack_modifier("Carrier", "Submarine") == 0.4
+    assert backend.attack_modifier("Battleship", "Submarine") == 0.3
+    assert backend.attack_modifier("Cruiser", "Submarine") == 0.5
     assert backend.attack_modifier("Carrier", "Battleship") == 1.5
     assert backend.attack_modifier("Cruiser", "Cruiser") == 1.0
 
-    # Asymmetric spotting: Destroyer spots Sub at 3; Sub spots Destroyer at 2.
+    # Mutual spotting: Destroyer and Submarine see each other at 3.
     assert backend.spot_distance("Destroyer", "Submarine") == 3.0
-    assert backend.spot_distance("Submarine", "Destroyer") == 2.0
+    assert backend.spot_distance("Submarine", "Destroyer") == 3.0
+    # Every non-Destroyer ship and Port detects Submarines at 1.
+    for spotter in (
+        "Carrier",
+        "Battleship",
+        "Cruiser",
+        "Submarine",
+        "Landing",
+        "Merchant",
+        "Builder",
+        "Port",
+    ):
+        assert backend.spot_distance(spotter, "Submarine") == 1.0
     # Sub spots Battleship at 4; Battleship spots Sub at 1.
     assert backend.spot_distance("Submarine", "Battleship") == 4.0
     assert backend.spot_distance("Battleship", "Submarine") == 1.0
@@ -237,8 +255,10 @@ def test_only_attack_what_you_spot_yourself_rule(backend: EngineBackend, tmp_pat
     "att_type,def_type,k,expected_p,tol",
     [
         ("SUBMARINE", "SUBMARINE", 2.0, 0.50, 0.08),
-        ("DESTROYER", "SUBMARINE", 2.0, 0.80, 0.08),
-        ("SUBMARINE", "DESTROYER", 2.0, 0.20, 0.08),
+        ("DESTROYER", "SUBMARINE", 2.0, 0.90, 0.08),
+        ("SUBMARINE", "DESTROYER", 2.0, 0.50, 0.08),
+        ("SUBMARINE", "CARRIER", 2.0, 0.80, 0.08),
+        ("CARRIER", "SUBMARINE", 2.0, 0.64 / 1.64, 0.08),
         ("CRUISER", "DESTROYER", 1.0, 2.25 / 3.25, 0.08),
         ("CRUISER", "DESTROYER", 4.0, (2.25**4) / (1.0 + 2.25**4), 0.05),
     ],

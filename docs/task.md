@@ -170,8 +170,8 @@ Source of truth: `battleboats/core/config/shipTypes.csv`, loaded by `battleboats
 | Carrier | 250 | 100 | 12 | 6 | Combat. Longest attack range and (among ships) very long port spotting. Pays the whole starting bank. |
 | Battleship | 200 | 125 | 4 | 3 | Combat. Highest strength, slow. |
 | Cruiser | 150 | 75 | 3 | 5 | Combat. Mid-weight, fast. |
-| Destroyer | 100 | 50 | 3 | 5 | Combat. Dedicated sub-hunter (attack modifier 2.0 vs Submarine). Cheap and fast. |
-| Submarine | 125 | 50 | 3 | 3 | Combat. Hard to see (most hulls spot it at 1; Destroyer at 3). Strong attack modifiers vs Carrier (3.0) and Battleship (4.0); weak vs Destroyer (0.5). |
+| Destroyer | 100 | 50 | 3 | 5 | Combat. Dedicated sub-hunter (attack modifier 3.0 vs Submarine). Cheap and fast. |
+| Submarine | 125 | 50 | 3 | 3 | Combat. Hard to see (most hulls and ports spot it at 1; Destroyer at 3). Strong attack modifiers vs Carrier (4.0), Battleship (5.0), and Cruiser (3.0); even vs Destroyer (1.0). |
 | Landing | 250 | 0 | 0 | 3 | **Cannot attack.** Always destroyed if attacked (strength 0). The only unit that can **capture** a port. Not consumed on capture. |
 | Merchant | 100 | 0 | 0 | 3 | **Cannot attack.** Always destroyed if attacked. Carries up to 100 materials from owned satellite ports to the home port. |
 | Builder | 250 | 0 | 0 | 3 | **Cannot attack.** Always destroyed if attacked. Consumed to **found a new port** on an adjacent empty land tile. |
@@ -199,25 +199,25 @@ Attack modifiers \(\mu\) from `battleboats/core/config/attackModifiers.csv` (att
 
 | atk ↓ \ def → | Carrier | Battleship | Cruiser | Destroyer | Submarine |
 |---|---:|---:|---:|---:|---:|
-| Carrier | 1.0 | 1.5 | 1.0 | 0.75 | 1.0 |
-| Battleship | 1.0 | 1.0 | 1.5 | 1.0 | 0.75 |
-| Cruiser | 1.25 | 1.0 | 1.0 | 1.5 | 1.0 |
-| Destroyer | 1.25 | 1.0 | 1.0 | 1.0 | 2.0 |
-| Submarine | 3.0 | 4.0 | 2.0 | 0.5 | 1.0 |
+| Carrier | 1.0 | 1.5 | 1.0 | 0.75 | 0.4 |
+| Battleship | 1.0 | 1.0 | 1.5 | 1.0 | 0.3 |
+| Cruiser | 1.25 | 1.0 | 1.0 | 1.5 | 0.5 |
+| Destroyer | 1.25 | 1.0 | 1.0 | 1.0 | 3.0 |
+| Submarine | 4.0 | 5.0 | 3.0 | 1.0 | 1.0 |
 
 Worked examples at \(k = 2\), using the table and the strength column (these are computed from the formula, not separate data):
 
 | Attacker vs defender | \(x\) | \(P(\text{kill})\) |
 |---|---|---:|
 | Any even same-type fight (μ = 1, equal S) | 1 | 0.50 |
-| Destroyer vs Submarine | \(50 \cdot 2 / 50 = 2\) | 0.80 |
-| Submarine vs Destroyer | \(50 \cdot 0.5 / 50 = 0.5\) | 0.20 |
-| Submarine vs Carrier | \(50 \cdot 3 / 100 = 1.5\) | 0.692 |
-| Submarine vs Battleship | \(50 \cdot 4 / 125 = 1.6\) | 0.719 |
+| Destroyer vs Submarine | \(50 \cdot 3 / 50 = 3\) | 0.90 |
+| Submarine vs Destroyer | \(50 \cdot 1 / 50 = 1\) | 0.50 |
+| Submarine vs Carrier | \(50 \cdot 4 / 100 = 2\) | 0.80 |
+| Submarine vs Battleship | \(50 \cdot 5 / 125 = 2\) | 0.80 |
 | Carrier vs Battleship | \(100 \cdot 1.5 / 125 = 1.2\) | 0.590 |
 | Battleship vs Carrier | \(125 \cdot 1 / 100 = 1.25\) | 0.610 |
 
-**Range vs spotting.** Being within `attack_range` is not enough. The attacker itself must also be within its spotting distance of that target type. A Carrier's attack range is 12, but it only spots a Destroyer at 3 and a Submarine at 2, so those are the effective engagement ranges. Another friendly scout seeing the target does not relax that check. If the attacker can spot the target, that target is also a fresh sighting for the attacking player.
+**Range vs spotting.** Being within `attack_range` is not enough. The attacker itself must also be within its spotting distance of that target type. A Carrier's attack range is 12, but it only spots a Destroyer at 3 and a Submarine at 1, so those are the effective engagement ranges. Another friendly scout seeing the target does not relax that check. If the attacker can spot the target, that target is also a fresh sighting for the attacking player.
 
 ---
 
@@ -233,17 +233,17 @@ Spotting is **asymmetric** and uses Manhattan distance. Observer \(o\) sees enem
 
 | spotter ↓ \ target → | Carrier | Battleship | Cruiser | Destroyer | Submarine | Landing | Merchant | Builder | Port |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Carrier | 6 | 6 | 4 | 3 | 2 | 8 | 8 | 8 | 16 |
+| Carrier | 6 | 6 | 4 | 3 | 1 | 8 | 8 | 8 | 16 |
 | Battleship | 4 | 4 | 3 | 3 | 1 | 4 | 4 | 4 | 8 |
 | Cruiser | 4 | 4 | 3 | 3 | 1 | 6 | 6 | 6 | 12 |
 | Destroyer | 4 | 4 | 3 | 3 | 3 | 8 | 8 | 8 | 16 |
-| Submarine | 4 | 4 | 3 | 2 | 1 | 2 | 2 | 2 | 4 |
+| Submarine | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | Landing | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | Merchant | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | Builder | 4 | 4 | 3 | 3 | 1 | 2 | 2 | 2 | 4 |
 | Port | 16 | 16 | 12 | 12 | 1 | **8** | 8 | 8 | 16 |
 
-So a **port spots a landing ship 8 tiles away**. A Destroyer spots a Submarine at 3, but a Submarine spots a Destroyer at 2. A Port spots a Submarine at only 1.
+So a **port spots a landing ship 8 tiles away**. A Destroyer and a Submarine mutually spot each other at 3. A Port spots a Submarine at only 1.
 
 **Sighting records** (`Sighting`, `PortSighting` in `battleboats/core/sighting.py`):
 
