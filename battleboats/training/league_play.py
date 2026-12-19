@@ -342,4 +342,5 @@ def _result(job, engine, lseat, w, max_turns, steps, forced, buys, traj, t0) -> 
         "n_decisions": len(traj),
         "wall_sec": round(time.time() - t0, 2),
         "transitions": pack_transitions(traj),
+        "learner_name": job.get("learner_name"),
     }

@@ -133,16 +133,35 @@ def build_index(league_dirs: Dict[str, Path], releases_dirs: Iterable[Path] = ()
                 if sha is None or isinstance(sha, float) or not str(sha):
                     continue
                 idx.add_sha(str(sha), (str(r.name), str(r.tag)))
-        for sub in ("snapshots", "checkpoints", "weights"):
-            d = ld / sub
-            for p in sorted(d.glob("*.pt")) if d.is_dir() else []:
-                upd = _update_from_name(p.name)
-                if upd is None:
-                    continue
-                player = (name, f"u{upd:06d}")
-                idx.add_sha(file_sha256(p), player)
-                if sub != "weights":
-                    idx.add_weights(p, player)
+        scan_roots = [(ld, name)]
+        if ld.is_dir():
+            for child in sorted(ld.iterdir()):
+                if child.is_dir() and child.name not in {"telemetry", "elo", "snapshots", "checkpoints", "weights"}:
+                    if (child / "snapshots").is_dir() or (child / "best.pt").is_file() or (child / "weights").is_dir():
+                        scan_roots.append((child, f"{name}/{child.name}"))
+        for root, player_name in scan_roots:
+            for sub in ("snapshots", "checkpoints", "weights"):
+                d = root / sub
+                for p in sorted(d.glob("*.pt")) if d.is_dir() else []:
+                    upd = _update_from_name(p.name)
+                    if upd is None:
+                        continue
+                    player = (player_name, f"u{upd:06d}")
+                    idx.add_sha(file_sha256(p), player)
+                    if sub != "weights":
+                        idx.add_weights(p, player)
+            best = root / "best.pt"
+            if best.is_file() and root != ld:
+                bj = root / "best.json"
+                try:
+                    info = json.loads(bj.read_text())
+                    upd = info.get("update")
+                    if upd is not None:
+                        player = (player_name, f"u{int(upd):06d}")
+                        idx.add_sha(file_sha256(best), player)
+                        idx.add_weights(best, player)
+                except (OSError, ValueError, TypeError):
+                    pass
     for rd in releases_dirs:
         rd = Path(rd)
         if not rd.is_dir():
@@ -201,7 +220,13 @@ def resolve_checkpoint(idx: CheckpointIndex, path: Optional[str], sha: Optional[
     if p is None:
         return None, "no checkpoint"
     rid = _run_id_from_path(p)
-    if p.name == "best.pt" and rid is not None:
+    player_name = rid
+    if rid is not None and p.parent.name in ("snapshots", "checkpoints", "weights"):
+        if p.parent.parent.name not in ("league",) and "league" in p.parts:
+            player_name = f"{rid}/{p.parent.parent.name}"
+    elif rid is not None and p.name == "best.pt" and p.parent.name != "league" and "league" in p.parts:
+        player_name = f"{rid}/{p.parent.name}"
+    if p.name == "best.pt" and player_name is not None:
         bj = p.parent / "best.json"
         try:
             info = json.loads(bj.read_text())
@@ -213,12 +238,12 @@ def resolve_checkpoint(idx: CheckpointIndex, path: Optional[str], sha: Optional[
             if upd is not None:
                 if src.is_file() and p.is_file() and weights_sha256(src) != weights_sha256(p):
                     return None, "best.pt differs from its best.json source"
-                return (rid, f"u{int(upd):06d}"), "best.json"
+                return (player_name, f"u{int(upd):06d}"), "best.json"
         except (OSError, ValueError):
             pass
     upd = _update_from_name(p.name)
-    if upd is not None and rid is not None and p.parent.name in ("snapshots", "checkpoints", "weights"):
-        return (rid, f"u{upd:06d}"), "path"
+    if upd is not None and player_name is not None and p.parent.name in ("snapshots", "checkpoints", "weights"):
+        return (player_name, f"u{upd:06d}"), "path"
     return None, "unknown checkpoint"
 
 

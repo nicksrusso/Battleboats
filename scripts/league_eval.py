@@ -39,6 +39,7 @@ if str(REPO) not in sys.path:
 from battleboats.training.desktop_lock import LockMonitor  # noqa: E402
 from battleboats.training.league import CLONE  # noqa: E402
 from battleboats.training.league_play import init_worker, play_game  # noqa: E402
+from battleboats.training.worker_pool import shutdown_executor  # noqa: E402
 
 
 def game_score(outcome: float) -> float:
@@ -176,7 +177,7 @@ def main(argv=None) -> int:
                     if len(rows) % 20 == 0:
                         print(f"[league_eval] {len(rows)}/{len(jobs)} games, {time.time() - t0:.0f}s", flush=True)
         finally:
-            ex.shutdown(wait=False, cancel_futures=True)
+            shutdown_executor(ex)
     summary = summarize(rows)
     summary.update({"eval_seed": a.eval_seed, "games_per_clone_per_seat": a.games, "learners_paths": learners,
                     "clones": clones, "wall_sec": time.time() - t0})
