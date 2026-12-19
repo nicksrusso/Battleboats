@@ -120,7 +120,9 @@ def new_policy(arch: Dict[str, Any], device: torch.device) -> PolicyNetwork:
     cfg.update(arch)
     # token_dim must match the live observation width.
     cfg["token_dim"] = int(TOKEN_DIM)
+    canonicalize_x = bool(cfg.pop("canonicalize_x", False))
     net = PolicyNetwork(**cfg)
+    net.canonicalize_x = canonicalize_x
     return net.to(device)
 
 
@@ -396,6 +398,14 @@ def main() -> None:
     parser.add_argument("--plan-coef", type=float, default=1.0, help="Weight of the plan-head cross-entropy.")
     parser.add_argument("--source-tag", type=str, default="tactical_bc", help="Checkpoint extra['source'] label.")
     parser.add_argument(
+        "--canonicalize-x",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Train with left-to-right observation/action canonicalization. "
+             "Default: on for a fresh run, inherit from --init-checkpoint otherwise. "
+             "Harvest labels must use the same flag.",
+    )
+    parser.add_argument(
         "--max-train-rows",
         type=int,
         default=250000,
@@ -521,6 +531,14 @@ def main() -> None:
             opt.load_state_dict(raw["optimizer"])
         start_epoch = int(args.start_epoch or (int(raw.get("epoch") or 0) + 1))
         print(f"resumed {ckpt_path}  start_epoch={start_epoch}", flush=True)
+    if args.canonicalize_x is None:
+        if args.init_checkpoint is None:
+            model.canonicalize_x = True
+        else:
+            model.canonicalize_x = bool(getattr(model, "canonicalize_x", False))
+    else:
+        model.canonicalize_x = bool(args.canonicalize_x)
+    print(f"canonicalize_x={model.canonicalize_x}", flush=True)
     if start_epoch < 1:
         start_epoch = 1
     if start_epoch > args.epochs:

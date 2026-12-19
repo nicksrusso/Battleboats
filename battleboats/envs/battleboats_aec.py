@@ -24,10 +24,16 @@ class BattleboatsAEC(BattleboatsBaseAEC):
         map_json_path: str,
         max_turns: int = DEFAULT_MAX_TURNS,
         backend: str = "python",
+        canonicalize_x: bool = False,
     ) -> None:
         """``backend`` defaults to ``python``: rollouts here are driven by Python policies,
         and the Rust facade is slower for those loops. ``auto``/``rust`` opt in."""
-        super().__init__(map_json_path=map_json_path, max_turns=max_turns, backend=backend)
+        super().__init__(
+            map_json_path=map_json_path,
+            max_turns=max_turns,
+            backend=backend,
+            canonicalize_x=canonicalize_x,
+        )
 
     def _possible_agents(self) -> list[str]:
         return list(AGENTS)

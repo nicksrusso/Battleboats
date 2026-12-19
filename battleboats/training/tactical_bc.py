@@ -77,7 +77,9 @@ def _actions_equivalent(a: Action, b: Action) -> bool:
     return a == b
 
 
-def encode_tactical_action(engine, player_id: int, action: Action) -> EncodeResult:
+def encode_tactical_action(
+    engine, player_id: int, action: Action, canonicalize_x: bool = False
+) -> EncodeResult:
     """Encode one tactical action in the pointer policy space.
 
     The observation is built from the same functions the PPO policy uses
@@ -88,7 +90,7 @@ def encode_tactical_action(engine, player_id: int, action: Action) -> EncodeResu
     legal = engine.enumerate_legal(player_id)
     if action not in legal:
         return EncodeResult(ok=False, error="not_in_legal_set")
-    masks = ActionMasks(engine, player_id)
+    masks = ActionMasks(engine, player_id, canonicalize_x=canonicalize_x)
     try:
         asset_idx, verb_idx, target_idx = masks.factor(action)
     except Exception as exc:  # KeyError when a referent is missing from tokens
@@ -103,7 +105,7 @@ def encode_tactical_action(engine, player_id: int, action: Action) -> EncodeResu
         return EncodeResult(ok=False, error=f"to_action:{type(exc).__name__}:{exc}")
     if not _actions_equivalent(roundtrip, action):
         return EncodeResult(ok=False, error="roundtrip_mismatch")
-    tokens = build_entity_tokens(engine, player_id)
+    tokens = build_entity_tokens(engine, player_id, canonicalize_x=canonicalize_x)
     globals_vec = build_globals(engine, player_id)
     verb = VERB_NAMES[int(verb_idx)]
     return EncodeResult(

@@ -18,6 +18,14 @@ Fog-of-war discipline (load-bearing):
     Coastline tiles → static coastal land from engine.map minus ports known
                       to player_id (owned or in port_sightings); unsighted
                       enemy ports remain plain coastline tokens so fog never leaks.
+
+Horizontal canonicalization (``canonicalize_x``, default off):
+    When enabled and the observer's own home port sits on the right half of
+    the board (``home_x >= width / 2``), every x coordinate is mirrored
+    (``x -> width - 1 - x``) before the Fourier features are written, and
+    token groups are sorted in that canonical frame. The decision uses only
+    the observer's own home port, which fog of war always reveals. Legacy
+    checkpoints leave the flag off and keep absolute coordinates.
 """
 
 import math
@@ -166,7 +174,25 @@ GLOBALS_DIM: int = 8
 # ============================================================================
 
 
-def build_observation(engine: "gameEngine", player_id: int) -> Dict[str, Any]:
+def flip_x_for_player(engine: "gameEngine", player_id: int, canonicalize_x: bool) -> bool:
+    """True when observations/actions for ``player_id`` should be mirrored in x.
+
+    Uses only the observer's own home-port x, which is always known. Enemy
+    home location is never consulted.
+    """
+    if not canonicalize_x:
+        return False
+    home_x = int(engine.players[player_id].home_port[0])
+    return home_x >= (engine.map.width / 2)
+
+
+def canonical_coord_x(x: int, width: int, flip: bool) -> int:
+    return (width - 1 - int(x)) if flip else int(x)
+
+
+def build_observation(
+    engine: "gameEngine", player_id: int, canonicalize_x: bool = False
+) -> Dict[str, Any]:
     """Build the full obs dict for `player_id`.
 
     Returns:
@@ -180,12 +206,14 @@ def build_observation(engine: "gameEngine", player_id: int) -> Dict[str, Any]:
     convention.
     """
     return {
-        "entity_tokens": build_entity_tokens(engine, player_id),
+        "entity_tokens": build_entity_tokens(engine, player_id, canonicalize_x=canonicalize_x),
         "globals": build_globals(engine, player_id),
     }
 
 
-def build_entity_tokens(engine: "gameEngine", player_id: int) -> np.ndarray:
+def build_entity_tokens(
+    engine: "gameEngine", player_id: int, canonicalize_x: bool = False
+) -> np.ndarray:
     """Assemble the (N, TOKEN_DIM) token tensor.
 
     Token sources, in deterministic order so token indices are stable
@@ -202,18 +230,22 @@ def build_entity_tokens(engine: "gameEngine", player_id: int) -> np.ndarray:
     """
     tokens: List[np.ndarray] = []
     home = engine.players[player_id].home_port
-    for kind, payload in _ordered_entities(engine, player_id):
+    flip = flip_x_for_player(engine, player_id, canonicalize_x)
+    width = int(engine.map.width)
+    if flip:
+        home = (canonical_coord_x(home[0], width, True), home[1])
+    for kind, payload in _ordered_entities(engine, player_id, canonicalize_x=canonicalize_x):
         row = np.zeros(TOKEN_DIM, dtype=np.float32)
         if kind == "friendly_ship":
-            _write_friendly_ship_token(row, payload, engine, home)
+            _write_friendly_ship_token(row, payload, engine, home, flip, width)
         elif kind == "friendly_port":
-            _write_friendly_port_token(row, payload, engine, home)
+            _write_friendly_port_token(row, payload, engine, home, flip, width)
         elif kind == "enemy_ship":
-            _write_enemy_ship_sighting_token(row, payload, engine, home)
+            _write_enemy_ship_sighting_token(row, payload, engine, home, flip, width)
         elif kind == "enemy_port":
-            _write_enemy_port_sighting_token(row, payload, engine, home)
+            _write_enemy_port_sighting_token(row, payload, engine, home, flip, width)
         elif kind == "coastline":
-            _write_coastline_token(row, payload, engine, home)
+            _write_coastline_token(row, payload, engine, home, flip, width)
         _write_board_size(row, engine)
         tokens.append(row)
 
@@ -224,7 +256,7 @@ def build_entity_tokens(engine: "gameEngine", player_id: int) -> np.ndarray:
     return np.zeros((0, TOKEN_DIM), dtype=np.float32)
 
 
-def _ordered_entities(engine: "gameEngine", player_id: int):
+def _ordered_entities(engine: "gameEngine", player_id: int, canonicalize_x: bool = False):
     """Yield (kind, payload) for every token, in the CANONICAL token order.
 
     Single source of truth for token ordering — both `build_entity_tokens` (which
@@ -232,22 +264,42 @@ def _ordered_entities(engine: "gameEngine", player_id: int):
     payload's identity) consume this, so token rows and their identities can never
     drift out of alignment. Policy heads point at indices into this order, and the
     action-mask adapter maps those indices back to ship ids / positions.
+
+    When ``canonicalize_x`` is set, each group is sorted in the observer's
+    canonical frame so a horizontally mirrored state produces the same order.
     """
-    for ship in engine.ships.values():
-        if ship.owner == player_id:
-            yield ("friendly_ship", ship)
-    for port in engine.ports.values():
-        if port.owner == player_id:
-            yield ("friendly_port", port)
-    for sighting in engine.known_enemy_ships(player_id):
+    ships = [ship for ship in engine.ships.values() if ship.owner == player_id]
+    ports = [port for port in engine.ports.values() if port.owner == player_id]
+    enemy_ships = list(engine.known_enemy_ships(player_id))
+    enemy_ports = list(engine.known_enemy_ports(player_id))
+    coast = list(_coastline_tiles(engine, player_id))
+    if canonicalize_x:
+        flip = flip_x_for_player(engine, player_id, True)
+        width = int(engine.map.width)
+
+        def pos_key(pos: Tuple[int, int]) -> Tuple[int, int]:
+            return (canonical_coord_x(pos[0], width, flip), int(pos[1]))
+
+        ships.sort(key=lambda s: (*pos_key(s.position), int(s.id)))
+        ports.sort(key=lambda p: pos_key(p.position))
+        enemy_ships.sort(key=lambda s: (*pos_key(s.position), int(s.ship_id)))
+        enemy_ports.sort(key=lambda p: pos_key(p.position))
+        coast.sort(key=pos_key)
+    for ship in ships:
+        yield ("friendly_ship", ship)
+    for port in ports:
+        yield ("friendly_port", port)
+    for sighting in enemy_ships:
         yield ("enemy_ship", sighting)
-    for port_sighting in engine.known_enemy_ports(player_id):
+    for port_sighting in enemy_ports:
         yield ("enemy_port", port_sighting)
-    for pos in _coastline_tiles(engine, player_id):
+    for pos in coast:
         yield ("coastline", pos)
 
 
-def build_entity_refs(engine: "gameEngine", player_id: int) -> List[Tuple[str, Any]]:
+def build_entity_refs(
+    engine: "gameEngine", player_id: int, canonicalize_x: bool = False
+) -> List[Tuple[str, Any]]:
     """Per-token IDENTITY, parallel to `build_entity_tokens` (same order, same length).
 
     Returns a list of (kind, ident) where ident is the thing token i refers to:
@@ -260,7 +312,7 @@ def build_entity_refs(engine: "gameEngine", player_id: int) -> List[Tuple[str, A
     engine's Action dataclasses.
     """
     refs: List[Tuple[str, Any]] = []
-    for kind, payload in _ordered_entities(engine, player_id):
+    for kind, payload in _ordered_entities(engine, player_id, canonicalize_x=canonicalize_x):
         if kind == "friendly_ship" or kind == "enemy_ship":
             refs.append((kind, payload.ship_id if kind == "enemy_ship" else payload.id))
         elif kind == "friendly_port" or kind == "enemy_port":
@@ -375,7 +427,18 @@ def _coastline_scan(m) -> Tuple[Tuple[int, int], ...]:
     return tuple(out)
 
 
-def _write_friendly_ship_token(row: np.ndarray, ship, engine: "gameEngine", home: Tuple[int, int]) -> None:
+def _token_xy(x: int, y: int, flip: bool, width: int) -> Tuple[int, int]:
+    return canonical_coord_x(x, width, flip), int(y)
+
+
+def _write_friendly_ship_token(
+    row: np.ndarray,
+    ship,
+    engine: "gameEngine",
+    home: Tuple[int, int],
+    flip: bool = False,
+    width: int = 0,
+) -> None:
     """Populate `row` (shape (TOKEN_DIM,)) for a friendly Ship.
 
     Caller is expected to have zero-initialized the row (np.zeros). We only
@@ -385,7 +448,7 @@ def _write_friendly_ship_token(row: np.ndarray, ship, engine: "gameEngine", home
     row[SHIP_TYPE_INDEX[ship.type]] = 1.0
 
     # Position: sinusoidal features of raw cell coords and home-relative offset
-    x, y = ship.position
+    x, y = _token_xy(ship.position[0], ship.position[1], flip, width)
     _write_position(row, x, y, home)
 
     # Owner — is_friendly=1, is_enemy=0
@@ -406,7 +469,14 @@ def _write_friendly_ship_token(row: np.ndarray, ship, engine: "gameEngine", home
     row[SHIP_STATE_OFFSET + 2] = ship.tiles_moved_this_turn / s.speed
 
 
-def _write_friendly_port_token(row: np.ndarray, port, engine: "gameEngine", home: Tuple[int, int]) -> None:
+def _write_friendly_port_token(
+    row: np.ndarray,
+    port,
+    engine: "gameEngine",
+    home: Tuple[int, int],
+    flip: bool = False,
+    width: int = 0,
+) -> None:
     """Populate `row` for a friendly Port.
 
     Stats and ship_state stay zero (ports aren't ships). Sighting_state stays
@@ -416,7 +486,7 @@ def _write_friendly_port_token(row: np.ndarray, port, engine: "gameEngine", home
     row[PORT_TYPE_INDEX] = 1.0
 
     # Position: sinusoidal features of raw cell coords and home-relative offset
-    x, y = port.position
+    x, y = _token_xy(port.position[0], port.position[1], flip, width)
     _write_position(row, x, y, home)
 
     # Owner — is_friendly=1
@@ -432,7 +502,14 @@ def _write_friendly_port_token(row: np.ndarray, port, engine: "gameEngine", home
         row[PORT_STATE_OFFSET + 2] = engine.players[port.owner].cash / CASH_SCALE
 
 
-def _write_enemy_ship_sighting_token(row: np.ndarray, sighting, engine: "gameEngine", home: Tuple[int, int]) -> None:
+def _write_enemy_ship_sighting_token(
+    row: np.ndarray,
+    sighting,
+    engine: "gameEngine",
+    home: Tuple[int, int],
+    flip: bool = False,
+    width: int = 0,
+) -> None:
     """Populate `row` for an enemy Sighting (fresh or stale).
 
     Stats come from BASE_STATS[sighting.type] — ship types are public knowledge
@@ -444,7 +521,7 @@ def _write_enemy_ship_sighting_token(row: np.ndarray, sighting, engine: "gameEng
 
     # Position — last-known location (current if fresh, frozen at last
     # observation if stale)
-    x, y = sighting.position
+    x, y = _token_xy(sighting.position[0], sighting.position[1], flip, width)
     _write_position(row, x, y, home)
 
     # Owner — is_enemy=1 (is_friendly stays 0 from zero-init)
@@ -464,7 +541,14 @@ def _write_enemy_ship_sighting_token(row: np.ndarray, sighting, engine: "gameEng
     row[SIGHTING_STATE_OFFSET + 1] = (engine.turn - sighting.turn_seen) / MAX_TURNS_SCALE
 
 
-def _write_enemy_port_sighting_token(row: np.ndarray, port_sighting, engine: "gameEngine", home: Tuple[int, int]) -> None:
+def _write_enemy_port_sighting_token(
+    row: np.ndarray,
+    port_sighting,
+    engine: "gameEngine",
+    home: Tuple[int, int],
+    flip: bool = False,
+    width: int = 0,
+) -> None:
     """Populate `row` for an enemy PortSighting (fresh or stale).
 
     Stockpile stays zero — private operational info even when the port is
@@ -477,7 +561,7 @@ def _write_enemy_port_sighting_token(row: np.ndarray, port_sighting, engine: "ga
     # Position — last-known location (ports are stationary so this is just
     # the port's tile; the freshness flag tells the network whether our
     # ownership record is current).
-    x, y = port_sighting.position
+    x, y = _token_xy(port_sighting.position[0], port_sighting.position[1], flip, width)
     _write_position(row, x, y, home)
 
     # Owner — is_enemy=1 (is_friendly stays 0 from zero-init)
@@ -491,7 +575,14 @@ def _write_enemy_port_sighting_token(row: np.ndarray, port_sighting, engine: "ga
     row[SIGHTING_STATE_OFFSET + 1] = (engine.turn - port_sighting.turn_seen) / MAX_TURNS_SCALE
 
 
-def _write_coastline_token(row: np.ndarray, position: Tuple[int, int], engine: "gameEngine", home: Tuple[int, int]) -> None:
+def _write_coastline_token(
+    row: np.ndarray,
+    position: Tuple[int, int],
+    engine: "gameEngine",
+    home: Tuple[int, int],
+    flip: bool = False,
+    width: int = 0,
+) -> None:
     """Populate `row` for a coastline tile.
 
     Coastline tiles are static map features — candidates for build_port
@@ -499,5 +590,5 @@ def _write_coastline_token(row: np.ndarray, position: Tuple[int, int], engine: "
     stays zero.
     """
     row[COASTLINE_TYPE_INDEX] = 1.0
-    x, y = position
+    x, y = _token_xy(position[0], position[1], flip, width)
     _write_position(row, x, y, home)

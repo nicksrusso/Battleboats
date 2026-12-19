@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -125,6 +126,26 @@ def _recommended_turns(data: dict) -> int:
     return turns
 
 
+def candidate_map_seed(seed: int, attempt: int) -> int:
+    """Deterministic generator seed for ``resolve_map`` retries.
+
+    Attempt 0 uses the requested seed, so a seed that already produces a
+    valid map keeps the same board (play-UI loads and human-game logs that
+    re-resolve a first-try seed stay stable). Later attempts hash
+    ``(seed, attempt)`` instead of walking ``seed+1``, ``seed+2``, ...
+    Walking forward made consecutive eval seeds such as 970000-970009
+    collapse onto the same first valid successor.
+    """
+    seed = abs(int(seed))
+    if attempt <= 0:
+        return seed
+    digest = hashlib.blake2b(
+        f"battleboats-map-retry:{seed}:{attempt}".encode(),
+        digest_size=8,
+    ).digest()
+    return int.from_bytes(digest, "big") & 0x7FFFFFFF
+
+
 def _generate_checked_map(
     out_path: Path,
     *,
@@ -139,8 +160,8 @@ def _generate_checked_map(
     yaml_path = out_path.parent / f"mapConfig_{label}.yaml"
     size = PoolSize(width=width, height=height, count=1, ports=ports)
     write_size_yaml(yaml_path, size, land_fraction, min_port_enemy_home_water)
-    for offset in range(120):
-        candidate_seed = abs(int(seed)) + offset
+    for attempt in range(120):
+        candidate_seed = candidate_map_seed(seed, attempt)
         try:
             generate_map_json(
                 str(yaml_path),

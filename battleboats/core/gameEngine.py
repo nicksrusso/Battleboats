@@ -29,6 +29,31 @@ MERCHANT_CAPACITY: int = 100
 _CARDINAL_OFFSETS: Tuple[Tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
 
 
+def canonical_spawn_key(
+    spawn: Tuple[int, int],
+    port: Tuple[int, int],
+    opp_home: Tuple[int, int],
+    width: int,
+) -> Tuple[int, int, int, int, int]:
+    """Sort key for the deterministic BuildShip spawn tile.
+
+    Closest Manhattan tile to the opponent home wins. Remaining ties prefer
+    the tile closer in x to that home (a horizontal step toward the enemy),
+    then closer in y, then smaller y. The last component is x in a frame
+    that flips when the port sits on the right half of the board, so a
+    horizontal reflection of the board reflects the chosen spawn. The old
+    lex-x tie-break sent left-side ports vertically and right-side ports
+    toward the enemy.
+    """
+    sx, sy = spawn
+    ox, oy = opp_home
+    manh = abs(sx - ox) + abs(sy - oy)
+    dx = abs(sx - ox)
+    dy = abs(sy - oy)
+    cx = (width - 1 - sx) if port[0] * 2 >= width else sx
+    return (manh, dx, dy, sy, cx)
+
+
 class gameEngine:
     """Sole owner of game state and all rules.
 
@@ -536,11 +561,11 @@ class gameEngine:
             # game horizon. Picking deterministically here drops root branching
             # factor by ~4× and lets MCTS spend its budget on real decisions.
             #
-            # Rule: spawn closest to the opp home port (ties broken by lex
-            # order on position). For combat ships and landings this points
-            # them the right way out of the gate; for merchants/builders
-            # they'll move anyway and the one-tile delta is irrelevant.
+            # Rule: spawn closest to the opp home port. Manhattan ties prefer
+            # the horizontal step toward that home so left- and right-side
+            # ports behave the same way; see canonical_spawn_key.
             opp_home = self.players[1 - player_id].home_port
+            width = self.map.width
             for port in player.owned_port_positions:
                 if self.ports[port].locked_this_turn:
                     continue  # captured or built this turn
@@ -559,7 +584,7 @@ class gameEngine:
                     continue
                 canonical_spawn = min(
                     candidate_spawns,
-                    key=lambda s: (self.map.manhattan(s, opp_home), s),
+                    key=lambda s, port=port: canonical_spawn_key(s, port, opp_home, width),
                 )
                 for t in affordable_types:
                     actions.append(BuildShipAction(port, canonical_spawn, t))

@@ -16,6 +16,30 @@ use crate::tables::tables;
 
 const CARDINALS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
+/// Sort key matching `gameEngine.canonical_spawn_key`.
+///
+/// Closest Manhattan tile to the opponent home wins. Ties prefer the tile
+/// closer in x to that home, then closer in y, then smaller y, then x in a
+/// frame that flips when the port sits on the right half of the board.
+pub fn canonical_spawn_key(
+    spawn: (i32, i32),
+    port: (i32, i32),
+    opp_home: (i32, i32),
+    width: i32,
+) -> (i32, i32, i32, i32, i32) {
+    let (sx, sy) = spawn;
+    let (ox, oy) = opp_home;
+    let manh = Map::manhattan(spawn, opp_home);
+    let dx = (sx - ox).abs();
+    let dy = (sy - oy).abs();
+    let cx = if port.0 * 2 >= width {
+        width - 1 - sx
+    } else {
+        sx
+    };
+    (manh, dx, dy, sy, cx)
+}
+
 /// `BASE_STATS` insertion order (shipTypes.csv), which is the buy order.
 const BUILD_ORDER: [ShipType; 8] = [
     ShipType::Carrier,
@@ -202,9 +226,10 @@ impl GameState {
                     }
                     spawns.push(spawn);
                 }
+                let width = self.map.width;
                 let Some(canonical) = spawns
                     .into_iter()
-                    .min_by_key(|s| (Map::manhattan(*s, opp_home), s.0, s.1))
+                    .min_by_key(|s| canonical_spawn_key(*s, port, opp_home, width))
                 else {
                     continue;
                 };
@@ -574,5 +599,60 @@ impl GameState {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::action::Action;
+    use crate::map::Map;
+    use crate::state::GameState;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    fn spawn_of(state: &GameState, player_id: i64) -> (i32, i32) {
+        state
+            .enumerate_legal(player_id)
+            .into_iter()
+            .find_map(|action| match action {
+                Action::BuildShip {
+                    spawn_x, spawn_y, ..
+                } => Some((spawn_x, spawn_y)),
+                _ => None,
+            })
+            .expect("expected a BuildShip action")
+    }
+
+    fn reflect_x(x: i32, width: i32) -> i32 {
+        width - 1 - x
+    }
+
+    #[test]
+    fn spawn_tie_break_is_left_right_symmetric() {
+        // Homes sit on different rows, so a horizontal step toward the enemy
+        // ties Manhattan distance with the vertical step toward the enemy y.
+        let width = 12;
+        let json = r#"{"width":12,"height":8,"land":[[2,5],[9,2]],"ports":{"0":[[2,5]],"1":[[9,2]]}}"#;
+        let map = Map::load_json(json).unwrap();
+        let mut state = GameState::reset_from_map(map, 2.0).unwrap();
+        let left = spawn_of(&state, 0);
+        assert_eq!(left, (3, 5), "left port should step toward the enemy");
+
+        state
+            .apply(&Action::EndTurn, &mut StdRng::seed_from_u64(0), None)
+            .unwrap();
+        let right = spawn_of(&state, 1);
+        assert_eq!(right, (8, 2), "right port should step toward the enemy");
+
+        let reflected = r#"{"width":12,"height":8,"land":[[9,5],[2,2]],"ports":{"0":[[2,2]],"1":[[9,5]]}}"#;
+        let rmap = Map::load_json(reflected).unwrap();
+        let mut rstate = GameState::reset_from_map(rmap, 2.0).unwrap();
+        let rleft = spawn_of(&rstate, 0);
+        rstate
+            .apply(&Action::EndTurn, &mut StdRng::seed_from_u64(0), None)
+            .unwrap();
+        let rright = spawn_of(&rstate, 1);
+        assert_eq!(rleft, (reflect_x(right.0, width), right.1));
+        assert_eq!(rright, (reflect_x(left.0, width), left.1));
     }
 }

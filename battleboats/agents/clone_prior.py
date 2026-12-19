@@ -226,7 +226,11 @@ def _factored_probs(net, states):
     dev = next(net.parameters()).device
     pre=[]
     for e, side, legal in states:
-        m = ActionMasks(hydrate_view(e), int(side)); m._ensure_built()
+        m = ActionMasks(
+            hydrate_view(e),
+            int(side),
+            canonicalize_x=bool(getattr(net, "canonicalize_x", False)),
+        ); m._ensure_built()
         legal=[list(a) for a in legal]
         fac=[]
         for a in legal:

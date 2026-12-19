@@ -176,7 +176,9 @@ class PlanCloneAgent:
 
     @torch.no_grad()
     def choose(self, engine, pid: int, masks: Optional[ActionMasks] = None):
-        masks = masks if masks is not None else ActionMasks(engine, pid)
+        masks = masks if masks is not None else ActionMasks(
+            engine, pid, canonicalize_x=bool(getattr(self.net, "canonicalize_x", False))
+        )
         masks._ensure_built()
         can_build = any(BUILD in vs for vs in masks._verbs.values())
         if self.plan < 0 and can_build:

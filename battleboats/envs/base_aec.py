@@ -30,10 +30,12 @@ class BattleboatsBaseAEC(AECEnv):
         map_json_path: str,
         max_turns: int = DEFAULT_MAX_TURNS,
         backend: str = "python",
+        canonicalize_x: bool = False,
     ) -> None:
         """Store config; engine is created in reset()."""
         self.map_json_path = map_json_path
         self.max_turns = max_turns
+        self.canonicalize_x = bool(canonicalize_x)
         # Self-play collection builds its own ActionMasks and never reads
         # infos["legal_actions"], so it turns this off to skip a second
         # enumerate_legal per step.
@@ -129,7 +131,9 @@ class BattleboatsBaseAEC(AECEnv):
     def observe(self, agent: str) -> Dict[str, Any]:
         """Fog-filtered observation dict for ``agent``."""
         assert self.engine is not None
-        return observation.build_observation(self.engine, self._player_id(agent))
+        return observation.build_observation(
+            self.engine, self._player_id(agent), canonicalize_x=self.canonicalize_x
+        )
 
     def render(self) -> None:
         pass
