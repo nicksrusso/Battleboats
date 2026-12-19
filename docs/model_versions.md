@@ -107,6 +107,7 @@ experiment, not model versions; there is no tagged v0.2.1 model.
 
 - Game rebalance (Nick, 2026-11-24). Detection is now an exact spotting-distance matrix, `battleboats/core/config/visibilityMatrix.csv` (row spots column, in tiles), replacing the visibility × scouting coefficients, which are gone from `shipTypes.csv`. Submarine strength 100 → 50; Destroyer vs Submarine modifier 1.5 → 4; Submarine vs Carrier/Battleship/Cruiser 2/2/1 → 3/4/2.
 - Follow-up (#56): Destroyer strength 25 → 50, Destroyer vs Submarine modifier 4 → 2 (DD→SS P_kill stays 0.80), Submarine cost 100 → 125. Still v0.5.0 rules; no model was trained in between.
+- Follow-up: Submarine stealth and combat rebalance. Carrier spots Submarine 2 → 1; Submarine spots Destroyer 2 → 3. Attack modifiers: Submarine vs Carrier/Battleship/Cruiser/Destroyer 3/4/2/0.5 → 4/5/3/1; Carrier/Battleship/Cruiser/Destroyer vs Submarine 1/0.75/1/2 → 0.4/0.3/0.5/3. Still v0.5.0 rules; no model was trained in between.
 - **Observation coastline fix (v0.5.0, post-archive):** `observation.py` previously
   omitted *all* ports (including unsighted enemy ports) from coastline tokens,
   leaving holes at hidden enemy ports and dropping tiles when an unseen enemy

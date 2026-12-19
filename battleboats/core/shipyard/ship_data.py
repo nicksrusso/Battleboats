@@ -109,8 +109,8 @@ SPOT_MATRIX: Dict[SpotKey, Dict[SpotKey, float]] = _load_spot_matrix()
 def spot_distance(spotter: SpotKey, target: SpotKey) -> float:
     """Max Manhattan distance at which ``spotter`` sees ``target``.
 
-    Keys are ShipType members or ``PORT``. Not symmetric: a Destroyer sees a
-    Submarine farther out than the Submarine sees the Destroyer.
+    Keys are ShipType members or ``PORT``. Not symmetric: a Submarine sees a
+    Carrier farther out than the Carrier sees the Submarine.
     """
     return SPOT_MATRIX[spotter][target]
 

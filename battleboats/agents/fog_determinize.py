@@ -45,11 +45,11 @@ SPEED = {
 # spot distance [spotter][target]
 _SPOT_COLS = ["Carrier", "Battleship", "Cruiser", "Destroyer", "Submarine", "Landing", "Merchant", "Builder", "Port"]
 _SPOT_ROWS = {
-    "Carrier": [6, 6, 4, 3, 2, 8, 8, 8, 16],
+    "Carrier": [6, 6, 4, 3, 1, 8, 8, 8, 16],
     "Battleship": [4, 4, 3, 3, 1, 4, 4, 4, 8],
     "Cruiser": [4, 4, 3, 3, 1, 6, 6, 6, 12],
     "Destroyer": [4, 4, 3, 3, 3, 8, 8, 8, 16],
-    "Submarine": [4, 4, 3, 2, 1, 2, 2, 2, 4],
+    "Submarine": [4, 4, 3, 3, 1, 2, 2, 2, 4],
     "Landing": [4, 4, 3, 3, 1, 2, 2, 2, 4],
     "Merchant": [4, 4, 3, 3, 1, 2, 2, 2, 4],
     "Builder": [4, 4, 3, 3, 1, 2, 2, 2, 4],

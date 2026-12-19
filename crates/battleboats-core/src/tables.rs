@@ -200,11 +200,35 @@ mod tests {
         let t = tables();
         assert_eq!(
             t.attack_modifier(ShipType::Destroyer, ShipType::Submarine),
-            2.0
+            3.0
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Submarine, ShipType::Destroyer),
+            1.0
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Submarine, ShipType::Carrier),
+            4.0
         );
         assert_eq!(
             t.attack_modifier(ShipType::Submarine, ShipType::Battleship),
-            4.0
+            5.0
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Submarine, ShipType::Cruiser),
+            3.0
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Carrier, ShipType::Submarine),
+            0.4
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Battleship, ShipType::Submarine),
+            0.3
+        );
+        assert_eq!(
+            t.attack_modifier(ShipType::Cruiser, ShipType::Submarine),
+            0.5
         );
         assert_eq!(
             t.attack_modifier(ShipType::Landing, ShipType::Destroyer),
@@ -218,9 +242,64 @@ mod tests {
             3.0
         );
         assert_eq!(
+            t.spot_distance(
+                SpotKey::Ship(ShipType::Submarine),
+                SpotKey::Ship(ShipType::Destroyer)
+            ),
+            3.0
+        );
+        assert_eq!(
+            t.spot_distance(
+                SpotKey::Ship(ShipType::Carrier),
+                SpotKey::Ship(ShipType::Submarine)
+            ),
+            1.0
+        );
+        assert_eq!(
             t.spot_distance(SpotKey::Port, SpotKey::Ship(ShipType::Submarine)),
             1.0
         );
         assert_eq!(t.spot_distance(SpotKey::Port, SpotKey::Port), 16.0);
+    }
+
+    fn kill_probability(attacker: ShipType, defender: ShipType, k: f64) -> f64 {
+        let t = tables();
+        let sa = t.stats(attacker).strength;
+        let sd = t.stats(defender).strength;
+        let x = sa * t.attack_modifier(attacker, defender) / sd;
+        let xk = x.powf(k);
+        xk / (1.0 + xk)
+    }
+
+    #[test]
+    fn submarine_kill_probabilities_at_default_k() {
+        assert!(
+            (kill_probability(ShipType::Submarine, ShipType::Carrier, 2.0) - 0.80).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Submarine, ShipType::Battleship, 2.0) - 0.80).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Submarine, ShipType::Cruiser, 2.0) - 0.80).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Submarine, ShipType::Destroyer, 2.0) - 0.50).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Submarine, ShipType::Submarine, 2.0) - 0.50).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Destroyer, ShipType::Submarine, 2.0) - 0.90).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Carrier, ShipType::Submarine, 2.0) - (0.64 / 1.64)).abs()
+                < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Battleship, ShipType::Submarine, 2.0) - 0.36).abs() < 1e-12
+        );
+        assert!(
+            (kill_probability(ShipType::Cruiser, ShipType::Submarine, 2.0) - 0.36).abs() < 1e-12
+        );
     }
 }

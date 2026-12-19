@@ -10,10 +10,23 @@ import pytest
 
 battleboats_core = pytest.importorskip("battleboats_core")
 
-from battleboats.agents.fog_determinize import determinize_doc, initial_port_owners_from_map  # noqa: E402
+from battleboats.agents.fog_determinize import (  # noqa: E402
+    determinize_doc,
+    initial_port_owners_from_map,
+    spot_distance as fog_spot_distance,
+)
 from battleboats.agents.rust_mcts_engine import RustMctsEngine  # noqa: E402
+from battleboats.core.shipyard.ship_data import SPOT_KEYS, spot_distance  # noqa: E402
 from battleboats.training.value_net import ValueNet  # noqa: E402
 from battleboats.ui.maps import resolve_map  # noqa: E402
+
+
+def test_fog_determinize_spotting_matches_csv() -> None:
+    for spotter in SPOT_KEYS:
+        spotter_name = getattr(spotter, "value", spotter)
+        for target in SPOT_KEYS:
+            target_name = getattr(target, "value", target)
+            assert fog_spot_distance(spotter_name, target_name) == spot_distance(spotter, target)
 
 
 def _obs_key(engine: RustMctsEngine, pid: int) -> str:

@@ -10,7 +10,7 @@ A port is captured by positioning a LANDING ship on a water tile adjacent to an 
 
 A ship can attack any spotted enemy ship within its attack range on a given turn. Ships can move before attacking. When a player attacks, a probability of kill is calculated based on the relative strength of the attacker and defender, as well as a modifier based on each ship's type. The probability distribution is sampled, and the defending ship is deleted if destroyed. 
 
-Detection range is read from `battleboats/core/config/visibilityMatrix.csv`, same layout as `attackModifiers.csv`: the row ship (or port) spots the column ship (or port) within that many tiles (Manhattan). It is not symmetric, so a Destroyer can see a Submarine before the Submarine sees it. Every pair must be present or the loader raises. See [docs/combat_and_scouting.md](docs/combat_and_scouting.md).
+Detection range is read from `battleboats/core/config/visibilityMatrix.csv`, same layout as `attackModifiers.csv`: the row ship (or port) spots the column ship (or port) within that many tiles (Manhattan). It is not symmetric, so a Submarine can see a Carrier before the Carrier sees the Submarine. Every pair must be present or the loader raises. See [docs/combat_and_scouting.md](docs/combat_and_scouting.md).
 
 ## Economy
 
