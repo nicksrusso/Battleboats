@@ -121,6 +121,8 @@ poetry run python scripts/play.py --checkpoint-dir runs --port 8765
 
 Open the printed URL (`http://127.0.0.1:8765` by default). Fog of war applies to the human. The tactical and scripted agents are fog-limited too. A checkpoint uses the same masked policy as training. `--device auto` picks the ROCm GPU when the wheel can see it.
 
+Merchant trade routes: select one of your merchants, click **Set Route**, then click a friendly satellite port (or pick it in the inspector). Each turn the merchant loads, sails, unloads at home, and returns using only legal fog-limited actions. **Clear Route** or any manual move/load/unload cancels the route. If the satellite is captured or the merchant is destroyed, the route clears and the turn log says so.
+
 # Training pipelines
 
 Maintained entry points are listed by `poetry run python scripts/bb.py --list` (see `docs/cli.md`).
