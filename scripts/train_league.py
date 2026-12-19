@@ -83,6 +83,7 @@ from battleboats.training.plan_clone import is_plan_policy  # noqa: E402
 from battleboats.training.policy import set_dropout  # noqa: E402
 from battleboats.training.ppo_buffer import RolloutBuffer  # noqa: E402
 from battleboats.training.ppo_update import ppo_update  # noqa: E402
+from battleboats.training.worker_pool import StopFlag, shutdown_executor  # noqa: E402
 
 TRAIN_SEED_BASE = 2_000_000
 
@@ -574,6 +575,7 @@ def main(argv=None) -> int:
               f"{monitor.since_best} evals since improvement", flush=True)
     if (out / "STOPPED_REASON").exists():
         (out / "STOPPED_REASON").unlink()  # a direct relaunch (not via the driver, which refuses while it exists) clears it
+    signals = StopFlag().install()
 
     def request_stop(reason: str) -> None:
         nonlocal stop_reason
@@ -631,10 +633,13 @@ def main(argv=None) -> int:
     mem_paused = False
     try:
         while True:
-            stopping = stop_file.exists() or stop_reason is not None
+            stopping = stop_file.exists() or stop_reason is not None or signals.requested
             if stopping and upd_fut is None:
-                print("[league] STOP file found; saving and exiting" if stop_reason is None
-                      else f"[league] stopping: {stop_reason}", flush=True)
+                if signals.requested and stop_reason is None:
+                    print(f"[league] {signals.reason()}; saving and exiting", flush=True)
+                else:
+                    print("[league] STOP file found; saving and exiting" if stop_reason is None
+                          else f"[league] stopping: {stop_reason}", flush=True)
                 break
             if a.max_updates and st["update"] >= a.max_updates and upd_fut is None:
                 break
@@ -853,7 +858,7 @@ def main(argv=None) -> int:
         save_state()
         tw.flush()
         games_log.close()
-        ex.shutdown(wait=False, cancel_futures=True)
+        shutdown_executor(ex)
     (out / "metrics.json").write_text(json.dumps({"update": st["update"], "games": st["games"]}, indent=1))
     if stop_reason is not None:
         # Terminal: the driver does not restart a run that has STOPPED_REASON.

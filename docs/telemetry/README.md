@@ -1,8 +1,11 @@
 # League telemetry
 
-The league trainer (``scripts/train_league.py``) writes analysis tables as files
-under ``<run_dir>/league/telemetry/<table>/``. Nothing is written to a database
+The league trainers (``scripts/train_league.py`` and
+``scripts/train_multi_league.py``) write analysis tables as files under
+``<run_dir>/league/telemetry/<table>/``. Nothing is written to a database
 while it runs; ``scripts/telemetry_to_postgres.py`` loads the files later.
+A multi-personality run names each learner ``<run id>/<PERSONALITY>`` so Elo
+and telemetry can tell the six live policies apart.
 
 ## Files
 

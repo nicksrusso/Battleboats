@@ -45,6 +45,11 @@ first position of a step command is replaced by the interpreter running the runn
 Commit new configs. Change an experiment by adding or editing a config, not by
 passing extra flags.
 
+The shared multi-personality league is `configs/experiments/league_v1.1.0.yaml`.
+It runs `scripts/train_multi_league.py`: six named learners, each with its own
+canonicalized BC init and BC anchor, one GPU, one worker pool, and a shared
+snapshot pool. Per-personality artifacts land under `<run_dir>/league/<NAME>/`.
+
 ## What a run writes
 
 `runs/<name>/<timestamp>/`:
