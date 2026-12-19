@@ -220,6 +220,14 @@ def main(argv=None) -> int:
     g.add_argument("--anchor-kl-max", type=float, default=1.0, help="anchor_kl above this is unhealthy")
     g.add_argument("--health-patience", type=int, default=5, help="unhealthy updates in a row before stopping")
     g.add_argument("--max-consecutive-errors", type=int, default=20, help="stop after this many failed games in a row")
+    ap.add_argument(
+        "--canonicalize-x",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Train with left-to-right observation/action canonicalization. "
+             "Default: inherit from --init (legacy checkpoints stay off). "
+             "Pass --canonicalize-x only when the init weights already match that encoding.",
+    )
     a = ap.parse_args(argv)
 
     out = a.save_dir
@@ -240,6 +248,13 @@ def main(argv=None) -> int:
     learner, _cfg = load_checkpoint(Path(init_path), device)
     if not is_plan_policy(learner):
         raise SystemExit("--init must be a plan-head clone")
+    if a.canonicalize_x is None:
+        learner.canonicalize_x = bool(_cfg.get("canonicalize_x", False))
+    else:
+        learner.canonicalize_x = bool(a.canonicalize_x)
+    _cfg = dict(_cfg)
+    _cfg["canonicalize_x"] = bool(learner.canonicalize_x)
+    print(f"[league] canonicalize_x={learner.canonicalize_x}", flush=True)
     set_dropout(learner, 0.0)
     anchor_path = str(Path(a.anchor).resolve()) if a.anchor else init_path
     if anchor_path == init_path:

@@ -64,8 +64,9 @@ def _play_game(
     policy=None,
     device=None,
     gamma: float = GAMMA_DEFAULT,
+    canonicalize_x: bool = False,
 ) -> Dict[str, Any]:
-    env = BattleboatsAEC(str(map_path), max_turns=max_turns)
+    env = BattleboatsAEC(str(map_path), max_turns=max_turns, canonicalize_x=canonicalize_x)
     if hasattr(env, "prime_legal_actions"):
         env.prime_legal_actions = False
     env.reset(seed=seed)
@@ -82,7 +83,12 @@ def _play_game(
             return random_action(env.engine, pid, rngs[pid])
         import torch
 
-        masks = ActionMasks(env.engine, pid, device=device)
+        masks = ActionMasks(
+            env.engine,
+            pid,
+            device=device,
+            canonicalize_x=bool(getattr(policy, "canonicalize_x", False)),
+        )
         with torch.no_grad():
             a_idx, v_idx, t_idx, _logp, _value = policy.act(
                 masks.tokens, masks.pad_mask, masks, skill_idx=0, globals=masks.globals
@@ -111,7 +117,12 @@ def _play_game(
         if actors[pid] in LABEL_KINDS or is_scripted_agent_kind(actors[pid]):
             # The policy has one buy per (port, type); scripted_agent picks its own
             # spawn tile, so its buys are labelled as the canonical legal buy.
-            encoded = encode_tactical_action(engine, pid, canonical_build_action(engine, pid, action))
+            encoded = encode_tactical_action(
+                engine,
+                pid,
+                canonical_build_action(engine, pid, action),
+                canonicalize_x=canonicalize_x,
+            )
             if encoded.ok:
                 rows_by_pid[pid].append(
                     {
@@ -316,6 +327,7 @@ def _run_job(payload: Tuple[Dict[str, Any], str, float]) -> Dict[str, Any]:
             policy=policy,
             device=_WORKER_DEVICE if policy is not None else None,
             gamma=gamma,
+            canonicalize_x=bool(job.get("canonicalize_x", False)),
         )
         meta = {
             "game_idx": gid,
@@ -375,6 +387,12 @@ def main() -> None:
     parser.add_argument("--gamma", type=float, default=GAMMA_DEFAULT)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
+        "--canonicalize-x",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Store left-to-right canonical observations and action labels (default on for new harvests).",
+    )
+    parser.add_argument(
         "--labeler",
         choices=sorted((*LABEL_KINDS, "fog_commander")),
         default="tactical",
@@ -404,6 +422,7 @@ def main() -> None:
     # Unique game_idx across kinds (self-play first).
     for i, job in enumerate(jobs):
         job["i_global"] = i
+        job["canonicalize_x"] = bool(args.canonicalize_x)
 
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)

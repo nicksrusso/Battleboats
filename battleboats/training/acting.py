@@ -17,7 +17,12 @@ def policy_action(policy: PolicyNetwork, engine, player_id: int) -> Action:
     (rollout, play UI) set ``policy.eval()`` themselves.
     """
     device = next(policy.parameters()).device
-    masks = ActionMasks(engine, player_id, device=device)
+    masks = ActionMasks(
+        engine,
+        player_id,
+        device=device,
+        canonicalize_x=bool(getattr(policy, "canonicalize_x", False)),
+    )
     if masks.n == 0:
         return EndTurnAction()
     asset_idx, verb_idx, target_idx, _logp, _value = policy.act(

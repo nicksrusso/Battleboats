@@ -67,7 +67,9 @@ def _policy_action(net, engine, pid: int):
 
     from battleboats.envs.action_masks import ActionMasks
 
-    masks = ActionMasks(engine, pid)
+    masks = ActionMasks(
+        engine, pid, canonicalize_x=bool(getattr(net, "canonicalize_x", False))
+    )
     with torch.no_grad():
         a, v, t, _lp, _val = net.act(masks.tokens, masks.pad_mask, masks, skill_idx=0, globals=masks.globals)
     return masks.to_action(asset_idx=a, verb_idx=v, target_idx=t)

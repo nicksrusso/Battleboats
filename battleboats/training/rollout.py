@@ -122,8 +122,13 @@ def collect_trajectory(
                 break
             continue
 
-        masks = ActionMasks(engine, pid, device=device)
         net = policy if pid == agent_pid else opponent_policy
+        masks = ActionMasks(
+            engine,
+            pid,
+            device=device,
+            canonicalize_x=bool(getattr(net, "canonicalize_x", False)),
+        )
         skill_idx = int(getattr(env, "skill_index", 0))
 
         # sample an action

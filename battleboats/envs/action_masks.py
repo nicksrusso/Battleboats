@@ -43,7 +43,12 @@ from battleboats.core.actions import (
     MoveAction,
 )
 from battleboats.core.shipyard.ship_type import ShipType
-from battleboats.envs.observation import build_entity_refs, build_entity_tokens, build_globals
+from battleboats.envs.observation import (
+    build_entity_refs,
+    build_entity_tokens,
+    build_globals,
+    flip_x_for_player,
+)
 from battleboats.training.policy import NUM_DIRECTIONS, NUM_SHIP_TYPES, NUM_VERBS, VERB_TO_IDX
 
 # Direction order (dx, dy) — fixed; index IS the move/build_port target. Movement
@@ -63,14 +68,16 @@ _NO_TARGET = -1  # sentinel target_idx for verbs with no sub-head
 class ActionMasks:
     """Legality masks + Action↔index translation for one engine state / player."""
 
-    def __init__(self, engine, player_id: int, device="cpu"):
+    def __init__(self, engine, player_id: int, device="cpu", canonicalize_x: bool = False):
         self.player_id = player_id
+        self.canonicalize_x = bool(canonicalize_x)
+        self.flip_x = flip_x_for_player(engine, player_id, self.canonicalize_x)
         # All tensors this object produces (eager `asset`/`pad_mask` AND the lazy
         # `tokens`/`verbs_for`/`target_for`) are built on this device, so the
         # rollout's net.act() — which pulls masks mid-forward — never mixes
         # cpu/cuda. Defaults to cpu so the harvest factor() hot path is unchanged.
         self.device = torch.device(device)
-        self.refs = build_entity_refs(engine, player_id)
+        self.refs = build_entity_refs(engine, player_id, canonicalize_x=self.canonicalize_x)
         self.n = len(self.refs)
 
         # token-index lookups by identity
@@ -126,7 +133,9 @@ class ActionMasks:
         Transition share one build. Treat it as read-only.
         """
         if self._tokens is None:
-            toks = build_entity_tokens(self._engine, self.player_id)
+            toks = build_entity_tokens(
+                self._engine, self.player_id, canonicalize_x=self.canonicalize_x
+            )
             self._tokens = torch.from_numpy(toks).unsqueeze(0).to(self.device)
         return self._tokens
 
@@ -177,7 +186,11 @@ class ActionMasks:
         return self._table[(a, v, t)]
 
     def _direction_idx(self, src, dst) -> int:
-        return DIR_TO_IDX[(dst[0] - src[0], dst[1] - src[1])]
+        dx = dst[0] - src[0]
+        dy = dst[1] - src[1]
+        if self.flip_x:
+            dx = -dx
+        return DIR_TO_IDX[(dx, dy)]
 
     # ------------------------------------------------------------------ masks
     @property
@@ -285,3 +298,8 @@ class BatchedMasks:
     def assets_for(self, verb_idx) -> torch.Tensor:
         """(B, N) bool — any real token (padding only)."""
         return self.pad_mask
+
+
+def canonicalize_x_of(policy) -> bool:
+    """Checkpoint flag; missing/legacy policies stay uncanonicalized."""
+    return bool(getattr(policy, "canonicalize_x", False)) if policy is not None else False

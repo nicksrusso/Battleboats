@@ -191,7 +191,8 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
         while engine.winner is None and engine.turn < max_turns and steps < max_steps:
             pid = int(engine.current_player)
             if pid == cs:
-                masks = ActionMasks(engine, pid)
+                canon = bool(getattr(net, "canonicalize_x", False)) if net is not None else False
+                masks = ActionMasks(engine, pid, canonicalize_x=canon)
                 legal = engine.enumerate_legal(pid)
                 c_plan0 = clone.plan if clone is not None else -1
                 if plan_sync and pid in teacher.memory:
@@ -244,7 +245,7 @@ def play(job: Dict[str, Any]) -> Dict[str, Any]:
                     agree["verb"] += int(l_f[1] == c_f[1])
                     if rng_keep.random() < keep:
                         rows.append({
-                            "tokens": build_entity_tokens(engine, pid).astype(np.float16),
+                            "tokens": build_entity_tokens(engine, pid, canonicalize_x=canon).astype(np.float16),
                             "globals": build_globals(engine, pid),
                             "action": [int(l_f[0]), int(l_f[1]), int(l_f[2])],
                             "verb": VERB_NAMES[int(l_f[1])],

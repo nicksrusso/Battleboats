@@ -55,7 +55,26 @@ def model_config_of(policy: PolicyNetwork) -> Dict[str, Any]:
         "action_order": str(getattr(policy, "action_order", "asset_first")),
         "move_hidden": int(getattr(policy, "move_hidden", 0)),
         "move_layers": int(getattr(policy, "move_layers", 2)),
+        "canonicalize_x": bool(getattr(policy, "canonicalize_x", False)),
     }
+
+
+# Keys stored in model_config that are not PolicyNetwork constructor args.
+_NON_ARCH_CONFIG_KEYS = frozenset({"canonicalize_x"})
+
+
+def architecture_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """``model_config`` entries that ``PolicyNetwork`` accepts."""
+    return {k: v for k, v in cfg.items() if k not in _NON_ARCH_CONFIG_KEYS}
+
+
+def canonicalize_x_of(cfg_or_policy: Any) -> bool:
+    """Read the horizontal-canonicalization flag. Absent means legacy False."""
+    if cfg_or_policy is None:
+        return False
+    if isinstance(cfg_or_policy, dict):
+        return bool(cfg_or_policy.get("canonicalize_x", False))
+    return bool(getattr(cfg_or_policy, "canonicalize_x", False))
 
 
 def save_checkpoint(
@@ -95,11 +114,14 @@ def load_checkpoint(
             "(expected keys model_state and model_config)"
         )
     cfg = dict(ckpt["model_config"])
+    cfg["canonicalize_x"] = bool(cfg.get("canonicalize_x", False))
     state = dict(ckpt["model_state"])
     old_dim = int(cfg["token_dim"])
+    arch = architecture_config(cfg)
     if old_dim < TOKEN_DIM:
         cfg["token_dim"] = TOKEN_DIM
-        policy = PolicyNetwork(**cfg)
+        arch = architecture_config(cfg)
+        policy = PolicyNetwork(**arch)
         state = _widen_input_proj(state, policy, old_dim)
         print(f"[checkpoint] widened proj {old_dim} -> {TOKEN_DIM} (zero-init new columns)")
     elif old_dim > TOKEN_DIM:
@@ -107,7 +129,7 @@ def load_checkpoint(
             f"{path} has token_dim={old_dim}, newer than current TOKEN_DIM={TOKEN_DIM}"
         )
     else:
-        policy = PolicyNetwork(**cfg)
+        policy = PolicyNetwork(**arch)
     current_keys = set(policy.state_dict())
     missing = [k for k in current_keys if k not in state]
     unexpected = [k for k in state if k not in current_keys]
@@ -118,6 +140,7 @@ def load_checkpoint(
     if only_global_proj:
         print(f"[checkpoint] initialized new global_proj ({policy.globals_dim} -> {policy.d_model})")
     policy.to(device)
+    policy.canonicalize_x = bool(cfg["canonicalize_x"])
     return policy, cfg
 
 
