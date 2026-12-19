@@ -1,0 +1,44 @@
+# v1.1.0 = shared 6-personality league. Each doctrine trains from its own canonicalized
+# (canonicalize_x=True) plan-head BC checkpoint, keeps a frozen BC anchor of that same
+# personality, and co-evolves against the other live learners, a shared PFSP snapshot
+# pool, and the six frozen BC clones.
+# Paths below are ready to edit: point each --learner / --clone at the v1.0.0 canon BC
+# best.pt for that doctrine. Stop: touch <run_dir>/league/STOP
+name: league_v1.1.0
+description: shared 6-personality league from canonicalized v1.0.0 BC clones; per-personality BC-anchor KL; 50/35/15 clone/snapshot/live-learner mix; lr 2.5e-5; target_kl 0.015; anchor_floor 0.02; critic_warmup 10; 48x24 rust
+seeds:
+  train: 0
+  eval: 970000
+steps:
+  - name: league
+    gpu: true
+    cmd: [python, scripts/train_multi_league.py,
+          --learner, "BALANCED_ADAPTIVE={repo}/runs/bc_clone_plan_balanced_adaptive_canon_v1.0.0/train_iter2/best.pt",
+          --learner, "ECONOMIC_BOOM={repo}/runs/bc_clone_plan_economic_boom_canon_v1.0.0/train_iter2/best.pt",
+          --learner, "RAIDER_BLITZ={repo}/runs/bc_clone_plan_raider_blitz_canon_v1.0.0/train_iter2/best.pt",
+          --learner, "WOLFPACK_STEALTH={repo}/runs/bc_clone_plan_wolfpack_stealth_canon_v1.0.0/train_iter2/best.pt",
+          --learner, "CAPITAL_ARMADA={repo}/runs/bc_clone_plan_capital_armada_canon_v1.0.0/train_iter2/best.pt",
+          --learner, "ISLAND_HOPPER={repo}/runs/bc_clone_plan_island_hopper_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "BALANCED_ADAPTIVE={repo}/runs/bc_clone_plan_balanced_adaptive_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "ECONOMIC_BOOM={repo}/runs/bc_clone_plan_economic_boom_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "RAIDER_BLITZ={repo}/runs/bc_clone_plan_raider_blitz_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "WOLFPACK_STEALTH={repo}/runs/bc_clone_plan_wolfpack_stealth_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "CAPITAL_ARMADA={repo}/runs/bc_clone_plan_capital_armada_canon_v1.0.0/train_iter2/best.pt",
+          --clone, "ISLAND_HOPPER={repo}/runs/bc_clone_plan_island_hopper_canon_v1.0.0/train_iter2/best.pt",
+          --save-dir, "{run_dir}/league",
+          --map, 48x24, --backend, rust, --device, cuda,
+          --workers-active, "2", --workers-idle, "12", --lock-poll-sec, "20",
+          --plateau-min-delta, "0.02", --plateau-patience, "6", --collapse-drop, "0.10", --collapse-evals, "2",
+          --entropy-floor, "1.0", --kl-max, "0.10", --anchor-kl-max, "1.0", --health-patience, "5",
+          --decisions-per-update, "16000", --minibatch, "128", --epochs, "3",
+          --lr, "2.5e-5", --clip, "0.2", --vf-coef, "0.5", --ent-coef, "0.003",
+          --target-kl, "0.015", --kl-stop, minibatch, --kl-window, "8", --kl-stop-factor, "1.5",
+          --gamma, "0.99", --lam, "0.95", --draw-reward, "-0.15",
+          --critic-warmup, "10", --anchor-coef, "0.1", --anchor-decay, "300", --anchor-floor, "0.02",
+          --clone-frac, "0.5", --snapshot-frac, "0.35", --pfsp-power, "2",
+          --snapshot-every, "25", --max-snapshots, "36", --max-staleness, "3",
+          --eval-every, "50", --eval-games, "10", --eval-round-robin, --eval-rr-games, "4",
+          --eval-seed, "{seeds.eval}",
+          --min-avail-gb, "5", --seed, "{seeds.train}",
+          --clone-tag, "v1.0.0-canon"]
+metrics_file: "{run_dir}/league/metrics.json"

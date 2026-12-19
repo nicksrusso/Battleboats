@@ -366,9 +366,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             prev = axes[axes["update_idx"] <= u]
             g_tot = int(prev["games_total"].iloc[-1]) if len(prev) else 0
             d_tot = int(prev["decisions_total"].iloc[-1]) if len(prev) else 0
+        doctrine = name[len(CLONE_PREFIX):].upper() if is_clone else (
+            name.rsplit("/", 1)[-1] if "/" in str(name) else None
+        )
         rows.append({
             "name": name, "tag": tag, "kind": kind,
-            "doctrine": name[len(CLONE_PREFIX):].upper() if is_clone else None,
+            "doctrine": doctrine,
             "update_idx": u, "games_total": g_tot, "decisions_total": d_tot,
             "elo": float(elo[i]), "elo_sd": float(sd[i]),
             "elo_low95": float(elo[i] - 1.96 * sd[i]), "elo_high95": float(elo[i] + 1.96 * sd[i]),
@@ -446,12 +449,20 @@ def plot(path: Path, ratings: pd.DataFrame, curve: pd.DataFrame, run_id: str, se
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(10, 6))
-    x = curve["update_idx"].to_numpy(dtype=float)
-    ax.fill_between(x, curve["elo_low95"], curve["elo_high95"], alpha=0.2, color="C0", label="learner 95% CI")
-    ax.plot(x, curve["elo"], "-o", color="C0", ms=4, label="learner version")
-    sn = curve[curve["kind"] == "snapshot"]
-    if len(sn):
-        ax.scatter(sn["update_idx"], sn["elo"], marker="D", color="C3", zorder=3, label="snapshot")
+    learner_names = [n for n in curve["name"].astype(str).unique()]
+    palette = plt.cm.tab10(np.linspace(0, 1, 10))
+    for i, lname in enumerate(learner_names):
+        sub = curve[curve["name"].astype(str) == lname].sort_values("update_idx")
+        x = sub["update_idx"].to_numpy(dtype=float)
+        color = palette[i % len(palette)]
+        label = lname.rsplit("/", 1)[-1] if "/" in lname else "learner version"
+        if len(learner_names) == 1:
+            ax.fill_between(x, sub["elo_low95"], sub["elo_high95"], alpha=0.2, color=color, label="learner 95% CI")
+        ax.plot(x, sub["elo"], "-o", color=color, ms=4, label=label)
+        sn = sub[sub["kind"] == "snapshot"]
+        if len(sn):
+            ax.scatter(sn["update_idx"], sn["elo"], marker="D", color=color, zorder=3,
+                       label="snapshot" if i == 0 else None)
     colors = plt.cm.tab10(np.linspace(0, 1, 10))
     for c, (_, r) in zip(colors, ratings[ratings.kind == "clone"].sort_values("elo").iterrows()):
         ax.axhline(r["elo"], ls="--", lw=1, color=c, label=f"{r['doctrine']} {r['elo']:.0f}")
@@ -462,8 +473,10 @@ def plot(path: Path, ratings: pd.DataFrame, curve: pd.DataFrame, run_id: str, se
     ax.legend(fontsize=8, loc="best", ncol=2)
     top = ax.secondary_xaxis("top")
     if len(curve) and curve["games_total"].notna().any():
+        ordered = curve.sort_values("update_idx")
+        x = ordered["update_idx"].to_numpy(dtype=float)
         ticks = np.linspace(x.min(), x.max(), min(6, max(2, len(x))))
-        gt = np.interp(ticks, x, curve["games_total"].astype(float).fillna(0))
+        gt = np.interp(ticks, x, ordered["games_total"].astype(float).fillna(0))
         top.set_xticks(ticks)
         top.set_xticklabels([f"{int(v)}" for v in gt])
         top.set_xlabel("train games played (cumulative)")
