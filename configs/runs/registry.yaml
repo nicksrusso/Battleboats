@@ -31,10 +31,7 @@ runs:
     config: configs/experiments/league_ba_v0.1.1.yaml
     parent: null
     major: true
-    note: First BA league run (config v0.1.1 added stopping rules on resume); peaked at u300, collapsed after the anchor decayed to 0.
-    releases:
-      - tag: v1.0.0
-        update: 300
+    note: First BA league run (config v0.1.1 added stopping rules on resume); peaked at u300 (formerly tagged v1.0.0, superseded by 6-personality canonicalized BC v1.0.0), collapsed after the anchor decayed to 0.
 
   - id: league_ba_v0.2.0
     version: 0.2.0
@@ -43,7 +40,7 @@ runs:
     config: configs/experiments/league_ba_v0.2.0.yaml
     parent: {id: league_ba_v0.1.0, update: 300}
     major: true
-    note: Restart from v0.1.0 u300 (v1.0.0) with anchor floor 0.02, lr 2.5e-5 and per-minibatch target_kl 0.015.
+    note: Restart from v0.1.0 u300 (formerly v1.0.0) with anchor floor 0.02, lr 2.5e-5 and per-minibatch target_kl 0.015.
 
   - id: bc_league_sweep_v0.2.0
     version: 0.2.0
