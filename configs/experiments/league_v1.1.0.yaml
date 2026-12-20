@@ -28,6 +28,7 @@ steps:
           --save-dir, "{run_dir}/league",
           --map, 48x24, --backend, rust, --device, cuda,
           --workers-active, "2", --workers-idle, "12", --lock-poll-sec, "20",
+          --async-overlap, --amp-bf16,
           --plateau-min-delta, "0.02", --plateau-patience, "6", --collapse-drop, "0.10", --collapse-evals, "2",
           --entropy-floor, "1.0", --kl-max, "0.10", --anchor-kl-max, "1.0", --health-patience, "5",
           --decisions-per-update, "16000", --minibatch, "128", --epochs, "3",
