@@ -56,7 +56,16 @@ def _recording_agent_cls():
     import torch
 
     from battleboats.envs.action_masks import SHIP_TYPE_ORDER, ActionMasks
-    from battleboats.training.plan_clone import BUILD, PLAN_NONE, PlanCloneAgent, PlanMasks, plan_globals
+    from battleboats.training.plan_clone import (
+        BUILD,
+        PLAN_NONE,
+        PlanCloneAgent,
+        PlanMasks,
+        masks_for_policy,
+        obs_on_device,
+        plan_globals,
+        policy_device,
+    )
     from battleboats.training.policy import VERB_NAMES, VERBS_WITH_TARGET
     from battleboats.training.rollout import Transition
 
@@ -75,14 +84,14 @@ def _recording_agent_cls():
         @torch.no_grad()
         def choose(self, engine, pid: int, masks: Optional[ActionMasks] = None):
             net = self.net
-            masks = masks if masks is not None else ActionMasks(
-                engine, pid, canonicalize_x=bool(getattr(self.net, "canonicalize_x", False))
-            )
+            masks = masks_for_policy(net, engine, pid, masks)
             masks._ensure_built()
             can_build = any(BUILD in vs for vs in masks._verbs.values())
             plan_choice, plan_lp = -1, 0.0
+            device = policy_device(net)
+            tokens, pad_mask, globals_t = obs_on_device(masks, device)
             if self.plan < 0 and can_build:
-                _emb, ctx = net.encode(masks.tokens, masks.pad_mask, plan_globals(masks.globals, PLAN_NONE))
+                _emb, ctx = net.encode(tokens, pad_mask, plan_globals(globals_t, PLAN_NONE))
                 ctx = net._with_skill(ctx, 0, 1)
                 dist = torch.distributions.Categorical(logits=net.plan_logits(ctx)[0])
                 p = dist.sample()
@@ -91,8 +100,8 @@ def _recording_agent_cls():
                 name = SHIP_TYPE_ORDER[self.plan].value
                 self.stats["plans"][name] = self.stats["plans"].get(name, 0) + 1
             pm = PlanMasks(masks, self.plan)
-            g = plan_globals(masks.globals, self.plan)
-            a, v, t, lp, val = net.act(masks.tokens, masks.pad_mask, pm, skill_idx=0, globals=g)
+            g = plan_globals(globals_t, self.plan)
+            a, v, t, lp, val = net.act(tokens, pad_mask, pm, skill_idx=0, globals=g)
             verb_name = VERB_NAMES[int(v)]
             has_target = verb_name in VERBS_WITH_TARGET
             self.pending = Transition(
