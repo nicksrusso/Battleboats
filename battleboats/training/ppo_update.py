@@ -16,7 +16,8 @@ masked distribution.
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+import contextlib
+from typing import Dict, Iterator, Optional, Tuple
 
 import torch
 
@@ -27,6 +28,24 @@ from battleboats.training.policy import VERB_TO_IDX, PolicyNetwork
 
 # Cap on log(pi_new / pi_old) when dual_clip is on (exp(20) ~ 4.9e8).
 LOG_RATIO_MAX = 20.0
+
+
+def amp_bf16_enabled(amp_bf16: bool, device: Optional[torch.device]) -> bool:
+    """bf16 autocast is a CUDA/ROCm path; CPU and a missing device stay fp32."""
+    if not amp_bf16 or device is None:
+        return False
+    return torch.device(device).type == "cuda"
+
+
+def _autocast(enabled: bool):
+    if not enabled:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+
+
+def _fp32(t: torch.Tensor) -> torch.Tensor:
+    return t.float() if t.is_floating_point() else t
+
 
 def ppo_update(
     policy: PolicyNetwork,
@@ -49,6 +68,7 @@ def ppo_update(
     kl_stop: str = "epoch",
     kl_window: int = 8,
     kl_stop_factor: float = 1.5,
+    amp_bf16: bool = False,
 ) -> Dict[str, float]:
     """Run K epochs of PPO on the data in ``buffer`` and update ``policy``.
 
@@ -104,6 +124,9 @@ def ppo_update(
             averaged only over build_ship rows so it is not diluted by
             asset/verb/move entropy. 0 = off (default). The joint ``ent_coef``
             term is unchanged.
+        amp_bf16: run the policy (and anchor) forward under CUDA bf16 autocast.
+            Ratios, KL, advantages, and the value loss stay fp32. No GradScaler
+            (bf16 does not need one). Ignored on CPU.
 
     Returns:
         A dict of mean scalar metrics: "policy_loss", "value_loss", "entropy",
@@ -116,6 +139,7 @@ def ppo_update(
     if kl_stop not in ("epoch", "minibatch"):
         raise ValueError(f"kl_stop must be 'epoch' or 'minibatch', not {kl_stop!r}")
 
+    use_amp = amp_bf16_enabled(amp_bf16, device)
     policy_losses, value_losses, entropies, hull_ents = [], [], [], []
     approx_kls, clip_fracs, anchor_kls, grad_norms = [], [], [], []
     epochs_run = 0
@@ -124,36 +148,45 @@ def ppo_update(
     mb_kls: list = []  # pre-step approx KL of every minibatch looked at
     kl_mb = kl_stop == "minibatch" and target_kl is not None and not value_only
 
+    def _minibatches() -> Iterator[Tuple[Dict[str, torch.Tensor], object]]:
+        return buffer.iter_minibatches(minibatch_size, device=device, prestage=True)
+
     for epoch in range(epochs):
         epoch_start = len(approx_kls)
-        for batch, masks in buffer.iter_minibatches(minibatch_size, device=device):
-            logp_new, entropy, value, factors = policy.evaluate_actions(
-                batch["tokens"],
-                batch["pad_mask"],
-                batch["asset_idx"],
-                batch["verb_idx"],
-                batch["target_idx"],
-                masks,
-                skill_idx=batch.get("skill_idx"),
-                globals=batch.get("globals"),
-                return_factors=True,
-            )
-            plan_rows = None
-            if is_plan_policy(policy) and "plan_choice" in batch:
-                plan_rows = (batch["plan_choice"] >= 0).nonzero(as_tuple=True)[0]
-                if plan_rows.numel():
-                    plp, pent = plan_choice_logp(
-                        policy,
-                        batch["tokens"][plan_rows],
-                        batch["pad_mask"][plan_rows],
-                        batch["globals"][plan_rows],
-                        batch["plan_choice"][plan_rows],
-                    )
-                    logp_new = logp_new.index_add(0, plan_rows, plp)
-                    entropy = entropy.index_add(0, plan_rows, pent)
-            if value_only:
-                value = policy.value(factors["context"].detach())
-            adv = batch["advantage"]
+        for batch, masks in _minibatches():
+            with _autocast(use_amp):
+                logp_new, entropy, value, factors = policy.evaluate_actions(
+                    batch["tokens"],
+                    batch["pad_mask"],
+                    batch["asset_idx"],
+                    batch["verb_idx"],
+                    batch["target_idx"],
+                    masks,
+                    skill_idx=batch.get("skill_idx"),
+                    globals=batch.get("globals"),
+                    return_factors=True,
+                )
+                plan_rows = None
+                if is_plan_policy(policy) and "plan_choice" in batch:
+                    plan_rows = (batch["plan_choice"] >= 0).nonzero(as_tuple=True)[0]
+                    if plan_rows.numel():
+                        plp, pent = plan_choice_logp(
+                            policy,
+                            batch["tokens"][plan_rows],
+                            batch["pad_mask"][plan_rows],
+                            batch["globals"][plan_rows],
+                            batch["plan_choice"][plan_rows],
+                        )
+                        logp_new = logp_new.index_add(0, plan_rows, plp)
+                        entropy = entropy.index_add(0, plan_rows, pent)
+                if value_only:
+                    value = policy.value(factors["context"].detach().float())
+            # Numerically sensitive reductions stay fp32 even when the forward
+            # ran in bf16: ratios, KL, advantages, and the value target.
+            logp_new = _fp32(logp_new)
+            entropy = _fp32(entropy)
+            value = _fp32(value)
+            adv = batch["advantage"].float()
             # Population std (unbiased=False): a size-1 minibatch — which happens
             # when the rollout overflows `rollout_decisions` by a partial game and
             # the tail chunk is 1 — gives std=0 here, not NaN. Default (unbiased,
@@ -161,7 +194,7 @@ def ppo_update(
             # writes NaN into every weight on optimizer.step(), surfacing as a
             # bogus "row with no legal option" assert on the next minibatch.
             adv = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-8)
-            log_ratio = logp_new - batch["logp_old"]
+            log_ratio = logp_new - batch["logp_old"].float()
             if dual_clip is not None:
                 log_ratio = log_ratio.clamp(max=LOG_RATIO_MAX)
             ratio = torch.exp(log_ratio)
@@ -178,11 +211,11 @@ def ppo_update(
             if dual_clip is not None:
                 obj = torch.where(adv < 0, torch.max(obj, dual_clip * adv), obj)
             policy_loss = -obj.mean()
-            value_loss = torch.nn.functional.mse_loss(value, batch["ret"])
+            value_loss = torch.nn.functional.mse_loss(value, batch["ret"].float())
             entropy_bonus = entropy.mean()
             build = batch["verb_idx"] == VERB_TO_IDX["build_ship"]
             if build.any():
-                hull_ent = factors["ent_target"][build].mean()
+                hull_ent = _fp32(factors["ent_target"])[build].mean()
             else:
                 hull_ent = entropy.new_zeros(())
             loss = (
@@ -193,7 +226,7 @@ def ppo_update(
             )
             anchor_kl = logp_new.new_zeros(())
             if anchor is not None and not value_only:
-                with torch.no_grad():
+                with torch.no_grad(), _autocast(use_amp):
                     alp = anchor.evaluate_actions(
                         batch["tokens"], batch["pad_mask"], batch["asset_idx"], batch["verb_idx"],
                         batch["target_idx"], masks, skill_idx=batch.get("skill_idx"),
@@ -205,7 +238,7 @@ def ppo_update(
                             batch["globals"][plan_rows], batch["plan_choice"][plan_rows],
                         )
                         alp = alp.index_add(0, plan_rows, aplp)
-                d = alp - logp_new
+                d = _fp32(alp) - logp_new
                 anchor_kl = (torch.exp(d) - d - 1.0).mean()
                 if anchor_coef > 0:
                     loss = loss + anchor_coef * anchor_kl
@@ -219,26 +252,30 @@ def ppo_update(
             with torch.no_grad():
                 approx_kl = ((ratio - 1) - log_ratio).mean()
                 clip_frac = ((ratio - 1).abs() > clip_eps).float().mean()
-                policy_losses.append(policy_loss.item())
-                value_losses.append(value_loss.item())
-                entropies.append(entropy_bonus.item())
-                hull_ents.append(hull_ent.item())
-                approx_kls.append(approx_kl.item())
-                clip_fracs.append(clip_frac.item())
-                anchor_kls.append(anchor_kl.item())
-                grad_norms.append(float(grad_norm))
+                policy_losses.append(policy_loss.detach())
+                value_losses.append(value_loss.detach())
+                entropies.append(entropy_bonus.detach())
+                hull_ents.append(hull_ent.detach())
+                approx_kls.append(approx_kl.detach())
+                clip_fracs.append(clip_frac.detach())
+                anchor_kls.append(anchor_kl.detach())
+                grad_norms.append(grad_norm.detach() if torch.is_tensor(grad_norm) else torch.tensor(float(grad_norm)))
         epochs_run += 1
         if kl_stopped:
             break
         # Early stop: the policy has moved far enough from the behavior policy.
         epoch_kls = approx_kls[epoch_start:]
         if (kl_stop == "epoch" and target_kl is not None and not value_only and epoch_kls
-                and sum(epoch_kls) / len(epoch_kls) > target_kl):
+                and float(torch.stack(epoch_kls).mean()) > target_kl):
             kl_stopped = True
             break
 
     def _mean(xs):
-        return sum(xs) / len(xs) if xs else 0.0
+        if not xs:
+            return 0.0
+        if torch.is_tensor(xs[0]):
+            return float(torch.stack(xs).mean())
+        return sum(xs) / len(xs)
 
     return {
         "policy_loss": _mean(policy_losses),

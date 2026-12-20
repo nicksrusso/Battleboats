@@ -325,6 +325,7 @@ def test_league_v110_config_dry_run():
         assert f"--learner {name}=" in text or f"{name}=" in text
     assert "2.5e-5" in text and "0.015" in text and "0.02" in text
     assert "--critic-warmup" in cmd and "10" in cmd
+    assert "--async-overlap" in cmd and "--amp-bf16" in cmd
 
 
 def test_human_games_resolve_multi_personality_snapshot(tmp_path: Path):
@@ -345,3 +346,112 @@ def test_stop_flag_records_sigterm():
     flag.requested = True
     flag.signum = int(signal.SIGTERM)
     assert "TERM" in (flag.reason() or "")
+
+
+def test_async_and_amp_cli_flags():
+    ml = _load_script("train_multi_league")
+    ap = ml.build_parser()
+    base = [
+        "--learner", "A=/a.pt", "--clone", "A=/a.pt", "--save-dir", "/tmp/x",
+    ]
+    defaults = ap.parse_args(base)
+    assert defaults.async_overlap is True
+    assert defaults.amp_bf16 is False
+    off = ap.parse_args(base + ["--no-async-overlap", "--amp-bf16"])
+    assert off.async_overlap is False
+    assert off.amp_bf16 is True
+
+
+def test_staleness_bound_drops_only_older_than_max():
+    ml = _load_script("train_multi_league")
+    assert ml.trajectory_too_stale(5, 5, 3) is False
+    assert ml.trajectory_too_stale(5, 2, 3) is False  # exactly at the bound
+    assert ml.trajectory_too_stale(5, 1, 3) is True
+    # Overlap: a game queued at update u finishing after PPO (update u+1) is age 1.
+    assert ml.trajectory_too_stale(6, 5, 3) is False
+    assert ml.trajectory_too_stale(6, 5, 0) is True
+
+
+def _tiny_league_argv(tmp_path: Path, save: Path, extra=None):
+    learners = []
+    clones = []
+    for i, name in enumerate(("BALANCED_ADAPTIVE", "RAIDER_BLITZ")):
+        p = tmp_path / f"{name}.pt"
+        if not p.is_file():
+            _write_ckpt(p, seed=30 + i, canonicalize_x=True)
+        learners += ["--learner", f"{name}={p}"]
+        clones += ["--clone", f"{name}={p}"]
+    argv = [
+        *learners, *clones, "--save-dir", str(save),
+        "--map", "12x6", "--backend", "rust", "--device", "cpu",
+        "--workers-active", "2", "--workers-idle", "2",
+        "--decisions-per-update", "8", "--minibatch", "8", "--epochs", "1",
+        "--critic-warmup", "0", "--eval-every", "1000", "--eval-games", "1",
+        "--no-eval-round-robin", "--snapshot-every", "1000",
+        "--max-staleness", "3", "--min-avail-gb", "0.1",
+        "--async-overlap",
+    ]
+    if extra:
+        argv += list(extra)
+    return argv
+
+
+def test_async_overlap_trains_resumes_and_honors_stop(tmp_path: Path):
+    ml = _load_script("train_multi_league")
+    save = tmp_path / "league"
+    rc = ml.main(_tiny_league_argv(tmp_path, save, ["--max-updates", "1"]))
+    assert rc == 0
+    ck = torch.load(save / "state.pt", map_location="cpu", weights_only=False)
+    assert ck["kind"] == "multi_league"
+    assert ck["counters"]["update"] == 1
+    assert (save / "BALANCED_ADAPTIVE" / "state.pt").is_file()
+    assert (save / "RAIDER_BLITZ" / "weights" / "learner_v000001.pt").is_file()
+
+    rc = ml.main(_tiny_league_argv(tmp_path, save, ["--max-updates", "2"]))
+    assert rc == 0
+    ck = torch.load(save / "state.pt", map_location="cpu", weights_only=False)
+    assert ck["counters"]["update"] == 2
+
+    (save / "STOP").write_text("stop\n")
+    rc = ml.main(_tiny_league_argv(tmp_path, save, ["--max-updates", "4"]))
+    assert rc == 0
+    ck = torch.load(save / "state.pt", map_location="cpu", weights_only=False)
+    assert ck["counters"]["update"] == 2
+    leftover = []
+    for pid_dir in Path("/proc").iterdir():
+        if not pid_dir.name.isdigit():
+            continue
+        try:
+            cmd = (pid_dir / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"train_multi_league.py" in cmd:
+            leftover.append(int(pid_dir.name))
+    assert leftover == []
+
+
+def test_stop_file_during_async_overlap_exits_cleanly(tmp_path: Path):
+    save = tmp_path / "league"
+    argv = [sys.executable, str(REPO / "scripts" / "train_multi_league.py"),
+            *_tiny_league_argv(tmp_path, save, ["--max-updates", "0"])]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(REPO), env.get("PYTHONPATH", "")])
+    env["WANDB_MODE"] = "disabled"
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    try:
+        assert wait_until(lambda: (save / "state.pt").is_file(), timeout=60)
+        # Give the pool a moment to spawn, then request a clean STOP.
+        wait_until(lambda: (save / "games.jsonl").is_file() or proc.poll() is not None, timeout=60)
+        (save / "STOP").write_text("stop\n")
+        rc = proc.wait(timeout=180)
+        out = proc.stdout.read() if proc.stdout else ""
+        assert rc == 0, out
+        assert (save / "state.pt").is_file()
+        ck = torch.load(save / "state.pt", map_location="cpu", weights_only=False)
+        assert ck["kind"] == "multi_league"
+        parent = proc.pid
+        assert wait_until(lambda: child_pids(parent) == [], timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

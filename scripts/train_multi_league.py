@@ -9,6 +9,13 @@ init checkpoint). Updates run round-robin on one GPU. Games from every learner
 share one spawn worker pool bounded by ``--workers-active``, ``--workers-idle``
 and ``--min-avail-gb``.
 
+Collection overlaps GPU PPO by default (``--async-overlap``): once every
+learner's buffer is full the update runs on a background thread while workers
+keep playing into the next buffers. Games more than ``--max-staleness`` updates
+old are dropped. ``--no-async-overlap`` restores the synchronous barrier
+(collect, then PPO, then collect). ``--amp-bf16`` runs the GPU PPO forward under
+bf16 autocast; ratios, KL, advantages, and the value loss stay fp32.
+
 Opponent mix per learner (defaults 50 / 35 / 15):
 
 * frozen BC clones (uniform),
@@ -31,9 +38,10 @@ import random
 import shutil
 import statistics
 import sys
+import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -139,6 +147,15 @@ def score_rows(rs: List[Dict[str, Any]]) -> float:
     if not rs:
         return float("nan")
     return sum(1.0 if r["outcome"] > 0 else 0.5 if r["outcome"] == 0 else 0.0 for r in rs) / len(rs)
+
+
+def trajectory_too_stale(current_update: int, version: int, max_staleness: int) -> bool:
+    """True when a finished game is older than ``--max-staleness`` updates."""
+    return int(current_update) - int(version) > int(max_staleness)
+
+
+def learner_buffers_full(buffers: Dict[str, List[Any]], names: List[str], decisions_per_update: int) -> bool:
+    return all(len(buffers[n]) >= decisions_per_update for n in names)
 
 
 def load_learner(name: str, init_path: str, anchor_path: Optional[str], device, canonicalize_x, lr: float):
@@ -273,6 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--snapshot-every", type=int, default=25)
     ap.add_argument("--max-snapshots", type=int, default=36)
     ap.add_argument("--max-staleness", type=int, default=3)
+    ap.add_argument("--async-overlap", action=argparse.BooleanOptionalAction, default=True,
+                    help="overlap CPU rollouts with GPU PPO (default on; --no-async-overlap for the sync barrier)")
+    ap.add_argument("--amp-bf16", action="store_true",
+                    help="CUDA/ROCm PPO forward/backward under bf16 autocast; no-op on CPU")
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--eval-games", type=int, default=10, help="per clone per seat")
     ap.add_argument("--eval-round-robin", action=argparse.BooleanOptionalAction, default=True,
@@ -619,8 +640,10 @@ def main(argv=None) -> int:
                         "steps_mean": statistics.mean(r["steps"] for r in rs),
                         "landing_share": bz.get("Landing", 0) / max(1, sum(bz.values())),
                     })
-            why = monitors[name].on_eval(v, m["eval/score_mean"] if clone_rows else 0.0)
-            if monitors[name].improved:
+            with stop_lock:
+                why = monitors[name].on_eval(v, m["eval/score_mean"] if clone_rows else 0.0)
+                improved = monitors[name].improved
+            if improved:
                 keep_best(name, v)
             print(f"[multi-league] eval {name} v{v}: score {m['eval/score_mean']:.3f} "
                   f"best {monitors[name].best_score:.3f} (u{monitors[name].best_update})", flush=True)
@@ -633,11 +656,14 @@ def main(argv=None) -> int:
     if st["update"] % a.eval_every == 0 and st["update"] not in st["evals_done"]:
         schedule_eval(st["update"])
 
+    stop_lock = threading.RLock()
+
     def request_stop(reason: str) -> None:
         nonlocal stop_reason
-        if stop_reason is None:
-            stop_reason = reason
-            print(f"[multi-league] AUTO-STOP: {reason}", flush=True)
+        with stop_lock:
+            if stop_reason is None:
+                stop_reason = reason
+                print(f"[multi-league] AUTO-STOP: {reason}", flush=True)
 
     # Rebuild per-personality stopping state from finished evals.
     for name in names:
@@ -662,11 +688,17 @@ def main(argv=None) -> int:
     ctx = mp.get_context("spawn")
     ex = ProcessPoolExecutor(max_workers=max(a.workers_active, a.workers_idle), mp_context=ctx,
                              initializer=init_worker)
+    upd_ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ppo") if a.async_overlap else None
+    upd_fut = None
+    ppo_bufs: Optional[Dict[str, List[Any]]] = None
+    ppo_games: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    ppo_meta: Optional[Dict[str, Any]] = None
     lock = LockMonitor(override_file=out / "LOCK_OVERRIDE")
     locked, lock_src = lock.poll()
     worker_cap = a.workers_idle if locked else a.workers_active
     t_lock = time.time()
-    print(f"[multi-league] screen {'locked' if locked else 'unlocked'} ({lock_src}); worker cap {worker_cap}",
+    print(f"[multi-league] screen {'locked' if locked else 'unlocked'} ({lock_src}); worker cap {worker_cap}; "
+          f"async_overlap={bool(a.async_overlap)} amp_bf16={bool(a.amp_bf16)}",
           flush=True)
     in_flight: Dict[Any, Dict[str, Any]] = {}
     buffers: Dict[str, List[Any]] = {n: [] for n in names}
@@ -678,14 +710,228 @@ def main(argv=None) -> int:
     session_updates = 0
     consecutive_errors = 0
     mem_paused = False
+
+    def run_ppo(train_bufs: Dict[str, List[Any]], u: int, value_only: bool, coef: float) -> Dict[str, Any]:
+        """Round-robin PPO for every learner. Only this call touches nets/opts."""
+        update_metrics: Dict[str, Any] = {}
+        nan_hit = False
+        for name in names:
+            L = learners[name]
+            rb = RolloutBuffer()
+            rb.transitions = train_bufs[name]
+            L["net"].train()
+            pm = ppo_update(
+                L["net"], L["opt"], rb, clip_eps=a.clip, vf_coef=a.vf_coef, ent_coef=a.ent_coef,
+                epochs=1 if value_only else a.epochs, minibatch_size=min(a.minibatch, max(1, len(rb))),
+                max_grad_norm=a.max_grad_norm, device=device, target_kl=a.target_kl,
+                anchor=L["anchor"], anchor_coef=coef, value_only=value_only,
+                kl_stop=a.kl_stop, kl_window=a.kl_window, kl_stop_factor=a.kl_stop_factor,
+                amp_bf16=a.amp_bf16,
+            )
+            for k, val in pm.items():
+                if isinstance(val, float) and val != val:
+                    request_stop(f"nan: {name} {k} is NaN at update {u}")
+                    nan_hit = True
+            update_metrics[name] = pm
+            with stop_lock:
+                why = monitors[name].on_update(u + 1, pm["entropy"], pm["approx_kl"], pm["anchor_kl"], value_only)
+            if why:
+                request_stop(f"{name}: {why}")
+        update_metrics["_nan_hit"] = nan_hit
+        return update_metrics
+
+    def finish_update(train_bufs, train_games, meta, update_metrics) -> bool:
+        """Publish, log, persist. Returns False when a NaN aborted the update."""
+        nonlocal t_upd, session_updates, ppo_bufs, ppo_games, ppo_meta
+        u = meta["u"]
+        value_only = meta["value_only"]
+        coef = meta["coef"]
+        t_collect = meta["t_collect"]
+        t_ppo = time.time() - meta["t_ppo0"]
+        nan_hit = bool(update_metrics.pop("_nan_hit", False))
+        if nan_hit:
+            return False
+        n_dec = sum(len(train_bufs[n]) for n in names)
+        st["decisions"] += n_dec
+        st["update"] = u = u + 1
+        snap_paths: Dict[str, Optional[Path]] = {n: None for n in names}
+        if u % a.snapshot_every == 0:
+            for name in names:
+                snap_paths[name] = learner_snapshot_path(out, name, u)
+                save_checkpoint(learners[name]["net"], snap_paths[name], extra={"update": u, "personality": name})
+        inflight_versions = {int(job["version"]) for job in in_flight.values()}
+        for name in names:
+            publish(name, u, snap_paths[name])
+            keep = {u - i for i in range(a.max_staleness + 4)} | set(evals) | inflight_versions
+            wdir = personality_dir(out, name) / "weights"
+            for p in wdir.glob("learner_v*.pt"):
+                v = int(p.stem.split("_v")[1])
+                if v not in keep and v < u:
+                    p.unlink()
+            if snap_paths[name] is not None:
+                sid = snapshot_id(name, u)
+                dropped = pool.add_snapshot(sid, str(snap_paths[name]), u, name,
+                                            agent_name=league_agent_name(run_id, name))
+                snap_meta[sid] = dict(pool.snapshots[-1] if pool.snapshots[-1]["id"] == sid
+                                      else {"id": sid, "path": str(snap_paths[name]), "update": u,
+                                            "personality": name})
+                print(f"[multi-league] snapshot {sid}" + (f" (pool drops {dropped['id']})" if dropped else ""),
+                      flush=True)
+            if u % a.checkpoint_every == 0:
+                save_checkpoint(learners[name]["net"],
+                                personality_dir(out, name) / "checkpoints" / f"update_{u:06d}.pt",
+                                extra={"update": u, "personality": name})
+        if u % a.eval_every == 0:
+            schedule_eval(u)
+        dt = time.time() - t_upd
+        st["wall_sec"] += dt
+        t_upd = time.time()
+        session_updates += 1
+        sess_h = (time.time() - t_session) / 3600
+        m: Dict[str, Any] = {
+            "ppo/value_only": float(value_only), "ppo/anchor_coef": coef, "ppo/lr": a.lr,
+            "ppo/decisions": n_dec, "time/ppo_sec": t_ppo, "time/collect_sec": t_collect,
+            "time/collect_wait_sec": t_collect, "time/update_sec": dt,
+            "time/async_overlap": float(bool(a.async_overlap)),
+            "totals/games": st["games"], "totals/decisions": st["decisions"],
+            "throughput/games_per_hour": session_games / sess_h if sess_h > 0 else 0,
+            "throughput/updates_per_hour": session_updates / sess_h if sess_h > 0 else 0,
+            "pool/snapshots": len(pool.snapshots),
+            "train/stale_dropped_total": st["stale_dropped"],
+            "sys/mem_available_gb": mem_available_gb(), "sys/rss_tree_gb": rss_tree_gb(),
+            "sys/mem_paused": float(mem_paused), "sys/worker_cap": worker_cap,
+            "sys/screen_locked": float(locked), "sys/games_running": len(in_flight),
+        }
+        all_gs = [r for n in names for r in train_games[n]]
+        m["train/games"] = len(all_gs)
+        m["train/score"] = score_rows(all_gs)
+        m["train/draw_rate"] = (sum(r["winner_seat"] is None for r in all_gs) / len(all_gs)) if all_gs else float("nan")
+        if all_gs:
+            m["train/staleness_mean"] = statistics.mean([u - 1 - r["version"] for r in all_gs])
+        for name in names:
+            pm = update_metrics[name]
+            gs = train_games[name]
+            for k, val in pm.items():
+                m[f"{name}/ppo/{k}"] = val
+            m[f"{name}/ppo/anchor_coef"] = coef
+            m[f"{name}/train/games"] = len(gs)
+            m[f"{name}/train/score"] = score_rows(gs)
+            m[f"{name}/train/score_vs_clones"] = score_rows([r for r in gs if r["opp_kind"] == CLONE])
+            m[f"{name}/train/score_vs_snapshots"] = score_rows([r for r in gs if r["opp_kind"] == SNAPSHOT])
+            m[f"{name}/train/score_vs_learners"] = score_rows([r for r in gs if r["opp_kind"] == LEARNER])
+            tw.add("league_updates", {
+                "league_name": run_id, "update_idx": u,
+                "learner_name": league_agent_name(run_id, name), "learner_tag": ltag(u),
+                "wall_time": utcnow(), "phase": "critic_warmup" if value_only else "ppo",
+                **{k: pm.get(k) for k in ("policy_loss", "value_loss", "entropy", "hull_entropy", "approx_kl",
+                                          "clip_frac", "anchor_kl", "grad_norm", "epochs_run", "minibatches_run",
+                                          "approx_kl_first", "approx_kl_last")},
+                "kl_stopped": bool(pm.get("kl_stopped")), "target_kl": a.target_kl,
+                "draw_rate": (sum(r["winner_seat"] is None for r in gs) / len(gs)) if gs else None,
+                "anchor_coef": coef, "lr": a.lr, "decisions": len(train_bufs[name]), "games": len(gs),
+                "collect_sec": t_collect, "ppo_sec": t_ppo, "update_sec": dt,
+                "games_per_hour": m["throughput/games_per_hour"],
+                "updates_per_hour": m["throughput/updates_per_hour"],
+                "score_train": m[f"{name}/train/score"],
+                "score_vs_clones": m[f"{name}/train/score_vs_clones"],
+                "score_vs_snapshots": m[f"{name}/train/score_vs_snapshots"],
+                "games_total": st["games"], "decisions_total": st["decisions"],
+                "pool_snapshots": len(pool.snapshots),
+                "mem_available_gb": m["sys/mem_available_gb"], "rss_tree_gb": m["sys/rss_tree_gb"],
+                "worker_cap": worker_cap, "screen_locked": locked,
+            })
+            print("[multi-league] u%d %s %s games=%d dec=%d score=%.3f akl=%.4f acoef=%.3f kl=%.4f ent=%.3f "
+                  "collect=%.0fs ppo=%.0fs upd=%.0fs" % (
+                      u, "V" if value_only else "P", name, len(gs), len(train_bufs[name]),
+                      m[f"{name}/train/score"] if gs else float("nan"),
+                      pm["anchor_kl"], coef, pm["approx_kl"], pm["entropy"],
+                      t_collect, t_ppo, dt), flush=True)
+        if pool.snapshots:
+            for name in names:
+                w = pool.pfsp_weights(name)
+                if w:
+                    m[f"{name}/pool/pfsp_max_share"] = max(w) / sum(w)
+        if device.type == "cuda":
+            m["sys/gpu_max_alloc_gb"] = torch.cuda.max_memory_allocated() / 1024**3
+        tracker.log(m, step=u)
+        games_log.flush()
+        persist()
+        if tw.due():
+            tw.flush()
+        ppo_bufs = ppo_games = ppo_meta = None
+        return True
+
+    def launch_or_run_ppo() -> Optional[bool]:
+        """Start PPO on the filled collect buffers. Async returns None; sync returns finish_update's bool."""
+        nonlocal buffers, games_by, upd_fut, ppo_bufs, ppo_games, ppo_meta
+        u = st["update"]
+        value_only = u < a.critic_warmup
+        ramp = max(0.0, 1.0 - max(0, u - a.critic_warmup) / max(1, a.anchor_decay))
+        coef = max(a.anchor_floor, a.anchor_coef * ramp)
+        t_collect = time.time() - t_upd
+        ppo_bufs, ppo_games = buffers, games_by
+        buffers = {n: [] for n in names}
+        games_by = {n: [] for n in names}
+        ppo_meta = {"u": u, "value_only": value_only, "coef": coef,
+                    "t_collect": t_collect, "t_ppo0": time.time()}
+        if a.async_overlap:
+            upd_fut = upd_ex.submit(run_ppo, ppo_bufs, u, value_only, coef)
+            return None
+        metrics = run_ppo(ppo_bufs, u, value_only, coef)
+        return finish_update(ppo_bufs, ppo_games, ppo_meta, metrics)
+
+    def ingest_done(done) -> None:
+        nonlocal consecutive_errors, session_games
+        for fut in done:
+            if fut is upd_fut:
+                continue
+            job = in_flight.pop(fut)
+            try:
+                r = fut.result()
+                consecutive_errors = 0
+            except Exception as exc:
+                st["errors"] += 1
+                consecutive_errors += 1
+                print(f"[multi-league] game {job['job_id']} failed: {type(exc).__name__}: {exc}", flush=True)
+                if a.max_consecutive_errors > 0 and consecutive_errors >= a.max_consecutive_errors:
+                    request_stop(f"errors: {consecutive_errors} games failed in a row "
+                                 f"(last: {type(exc).__name__}: {exc})")
+                if job["kind"] == "eval" and stop_reason is None:
+                    priority.append(job)
+                continue
+            trans = r.pop("transitions")
+            telemetry_game(r, job)
+            r.pop("telemetry", None)
+            r["learner_name"] = job.get("learner_name")
+            r["eval_kind"] = job.get("eval_kind")
+            if r["kind"] == "eval":
+                if r["version"] in evals:
+                    evals[r["version"]]["rows"].append(r)
+                    if len(evals[r["version"]]["rows"]) >= evals[r["version"]]["n"]:
+                        finish_eval(r["version"])
+                continue
+            st["games"] += 1
+            session_games += 1
+            r["worker_cap"] = job.get("worker_cap")
+            r["done_at"] = round(time.time(), 1)
+            games_log.write(json.dumps(r) + "\n")
+            lname = job["learner_name"]
+            pool.record(lname, Opponent(r["opp_kind"], r["opp_name"]), r["outcome"])
+            if trajectory_too_stale(st["update"], r["version"], a.max_staleness):
+                st["stale_dropped"] += 1
+                continue
+            buffers[lname].extend(unpack_transitions(trans))
+            games_by[lname].append(r)
+
     try:
         while True:
             stopping = stop_file.exists() or stop_reason is not None or signals.requested
-            if stopping:
+            ppo_running = upd_fut is not None
+            if stopping and not ppo_running:
                 print("[multi-league] STOP file found; saving and exiting" if stop_reason is None and not signals.requested
                       else f"[multi-league] stopping: {stop_reason or signals.reason()}", flush=True)
                 break
-            if a.max_updates and st["update"] >= a.max_updates:
+            if a.max_updates and st["update"] >= a.max_updates and not ppo_running:
                 break
             if time.time() - t_lock >= a.lock_poll_sec:
                 t_lock = time.time()
@@ -698,197 +944,64 @@ def main(argv=None) -> int:
                     tracker.log({"sys/worker_cap": worker_cap, "sys/screen_locked": float(locked)}, step=st["update"])
             avail = mem_available_gb()
             mem_paused = avail < a.min_avail_gb
-            buffers_full = all(len(buffers[n]) >= a.decisions_per_update for n in names)
-            while not mem_paused and not stopping and not buffers_full and len(in_flight) < worker_cap:
+            train_full = learner_buffers_full(buffers, names, a.decisions_per_update)
+            # Sync: drain in-flight games before PPO. Async: keep the pool busy
+            # during PPO until the NEXT buffers are full, then pause submissions
+            # so RAM stays bounded (one train snapshot + one collect set).
+            pause_train = train_full and (not a.async_overlap or ppo_running)
+            while not mem_paused and not stopping and len(in_flight) < worker_cap:
                 if priority:
                     job = priority.popleft()
+                elif pause_train:
+                    break
                 else:
                     job = train_job(buffers)
                     if job is None:
                         break
                 job["worker_cap"] = worker_cap
                 in_flight[ex.submit(play_game, job)] = job
-                buffers_full = all(len(buffers[n]) >= a.decisions_per_update for n in names) and not priority
-            if not in_flight:
-                if priority or not buffers_full:
+                train_full = learner_buffers_full(buffers, names, a.decisions_per_update)
+                pause_train = train_full and (not a.async_overlap or ppo_running)
+
+            if a.async_overlap and upd_fut is None and train_full and not stopping:
+                launch_or_run_ppo()
+                ppo_running = True
+
+            waits = list(in_flight)
+            if upd_fut is not None:
+                waits.append(upd_fut)
+            if not waits:
+                if a.async_overlap:
+                    if not train_full or stopping:
+                        time.sleep(1)
+                    continue
+                if priority or not train_full:
                     time.sleep(1)
                     continue
-            else:
-                done, _ = wait(list(in_flight), timeout=min(30.0, a.lock_poll_sec), return_when=FIRST_COMPLETED)
-                for fut in done:
-                    job = in_flight.pop(fut)
-                    try:
-                        r = fut.result()
-                        consecutive_errors = 0
-                    except Exception as exc:
-                        st["errors"] += 1
-                        consecutive_errors += 1
-                        print(f"[multi-league] game {job['job_id']} failed: {type(exc).__name__}: {exc}", flush=True)
-                        if a.max_consecutive_errors > 0 and consecutive_errors >= a.max_consecutive_errors:
-                            request_stop(f"errors: {consecutive_errors} games failed in a row "
-                                         f"(last: {type(exc).__name__}: {exc})")
-                        if job["kind"] == "eval" and stop_reason is None:
-                            priority.append(job)
-                        continue
-                    trans = r.pop("transitions")
-                    telemetry_game(r, job)
-                    r.pop("telemetry", None)
-                    r["learner_name"] = job.get("learner_name")
-                    r["eval_kind"] = job.get("eval_kind")
-                    if r["kind"] == "eval":
-                        if r["version"] in evals:
-                            evals[r["version"]]["rows"].append(r)
-                            if len(evals[r["version"]]["rows"]) >= evals[r["version"]]["n"]:
-                                finish_eval(r["version"])
-                        continue
-                    st["games"] += 1
-                    session_games += 1
-                    r["worker_cap"] = job.get("worker_cap")
-                    r["done_at"] = round(time.time(), 1)
-                    games_log.write(json.dumps(r) + "\n")
-                    lname = job["learner_name"]
-                    pool.record(lname, Opponent(r["opp_kind"], r["opp_name"]), r["outcome"])
-                    if st["update"] - r["version"] > a.max_staleness:
-                        st["stale_dropped"] += 1
-                        continue
-                    buffers[lname].extend(unpack_transitions(trans))
-                    games_by[lname].append(r)
+                ok = launch_or_run_ppo()
+                if ok is False:
+                    break
                 continue
 
-            # All learner buffers are full: round-robin PPO, then bookkeeping.
-            u = st["update"]
-            value_only = u < a.critic_warmup
-            ramp = max(0.0, 1.0 - max(0, u - a.critic_warmup) / max(1, a.anchor_decay))
-            coef = max(a.anchor_floor, a.anchor_coef * ramp)
-            t_collect = time.time() - t_upd
-            update_metrics: Dict[str, Any] = {}
-            t_ppo0 = time.time()
-            nan_hit = False
-            for name in names:
-                L = learners[name]
-                rb = RolloutBuffer()
-                rb.transitions = buffers[name]
-                L["net"].train()
-                pm = ppo_update(
-                    L["net"], L["opt"], rb, clip_eps=a.clip, vf_coef=a.vf_coef, ent_coef=a.ent_coef,
-                    epochs=1 if value_only else a.epochs, minibatch_size=min(a.minibatch, max(1, len(rb))),
-                    max_grad_norm=a.max_grad_norm, device=device, target_kl=a.target_kl,
-                    anchor=L["anchor"], anchor_coef=coef, value_only=value_only,
-                    kl_stop=a.kl_stop, kl_window=a.kl_window, kl_stop_factor=a.kl_stop_factor,
-                )
-                for k, val in pm.items():
-                    if isinstance(val, float) and val != val:
-                        request_stop(f"nan: {name} {k} is NaN at update {u}")
-                        nan_hit = True
-                update_metrics[name] = pm
-                why = monitors[name].on_update(u + 1, pm["entropy"], pm["approx_kl"], pm["anchor_kl"], value_only)
-                if why:
-                    request_stop(f"{name}: {why}")
-            t_ppo = time.time() - t_ppo0
-            if nan_hit:
-                break
-            n_dec = sum(len(buffers[n]) for n in names)
-            st["decisions"] += n_dec
-            st["update"] = u = u + 1
-            snap_paths: Dict[str, Optional[Path]] = {n: None for n in names}
-            if u % a.snapshot_every == 0:
-                for name in names:
-                    snap_paths[name] = learner_snapshot_path(out, name, u)
-                    save_checkpoint(learners[name]["net"], snap_paths[name], extra={"update": u, "personality": name})
-            for name in names:
-                publish(name, u, snap_paths[name])
-                keep = {u - i for i in range(a.max_staleness + 4)} | set(evals)
-                wdir = personality_dir(out, name) / "weights"
-                for p in wdir.glob("learner_v*.pt"):
-                    v = int(p.stem.split("_v")[1])
-                    if v not in keep and v < u:
-                        p.unlink()
-                if snap_paths[name] is not None:
-                    sid = snapshot_id(name, u)
-                    dropped = pool.add_snapshot(sid, str(snap_paths[name]), u, name,
-                                                agent_name=league_agent_name(run_id, name))
-                    snap_meta[sid] = dict(pool.snapshots[-1] if pool.snapshots[-1]["id"] == sid
-                                          else {"id": sid, "path": str(snap_paths[name]), "update": u,
-                                                "personality": name})
-                    print(f"[multi-league] snapshot {sid}" + (f" (pool drops {dropped['id']})" if dropped else ""),
-                          flush=True)
-                if u % a.checkpoint_every == 0:
-                    save_checkpoint(learners[name]["net"],
-                                    personality_dir(out, name) / "checkpoints" / f"update_{u:06d}.pt",
-                                    extra={"update": u, "personality": name})
-            if u % a.eval_every == 0:
-                schedule_eval(u)
-            dt = time.time() - t_upd
-            st["wall_sec"] += dt
-            t_upd = time.time()
-            session_updates += 1
-            sess_h = (time.time() - t_session) / 3600
-            m: Dict[str, Any] = {
-                "ppo/value_only": float(value_only), "ppo/anchor_coef": coef, "ppo/lr": a.lr,
-                "ppo/decisions": n_dec, "time/ppo_sec": t_ppo, "time/collect_sec": t_collect,
-                "time/update_sec": dt, "totals/games": st["games"], "totals/decisions": st["decisions"],
-                "throughput/games_per_hour": session_games / sess_h if sess_h > 0 else 0,
-                "throughput/updates_per_hour": session_updates / sess_h if sess_h > 0 else 0,
-                "pool/snapshots": len(pool.snapshots),
-                "sys/mem_available_gb": mem_available_gb(), "sys/rss_tree_gb": rss_tree_gb(),
-                "sys/mem_paused": float(mem_paused), "sys/worker_cap": worker_cap,
-                "sys/screen_locked": float(locked), "sys/games_running": len(in_flight),
-            }
-            all_gs = [r for n in names for r in games_by[n]]
-            m["train/games"] = len(all_gs)
-            m["train/score"] = score_rows(all_gs)
-            m["train/draw_rate"] = (sum(r["winner_seat"] is None for r in all_gs) / len(all_gs)) if all_gs else float("nan")
-            for name in names:
-                pm = update_metrics[name]
-                gs = games_by[name]
-                for k, val in pm.items():
-                    m[f"{name}/ppo/{k}"] = val
-                m[f"{name}/ppo/anchor_coef"] = coef
-                m[f"{name}/train/games"] = len(gs)
-                m[f"{name}/train/score"] = score_rows(gs)
-                m[f"{name}/train/score_vs_clones"] = score_rows([r for r in gs if r["opp_kind"] == CLONE])
-                m[f"{name}/train/score_vs_snapshots"] = score_rows([r for r in gs if r["opp_kind"] == SNAPSHOT])
-                m[f"{name}/train/score_vs_learners"] = score_rows([r for r in gs if r["opp_kind"] == LEARNER])
-                tw.add("league_updates", {
-                    "league_name": run_id, "update_idx": u,
-                    "learner_name": league_agent_name(run_id, name), "learner_tag": ltag(u),
-                    "wall_time": utcnow(), "phase": "critic_warmup" if value_only else "ppo",
-                    **{k: pm.get(k) for k in ("policy_loss", "value_loss", "entropy", "hull_entropy", "approx_kl",
-                                              "clip_frac", "anchor_kl", "grad_norm", "epochs_run", "minibatches_run",
-                                              "approx_kl_first", "approx_kl_last")},
-                    "kl_stopped": bool(pm.get("kl_stopped")), "target_kl": a.target_kl,
-                    "draw_rate": (sum(r["winner_seat"] is None for r in gs) / len(gs)) if gs else None,
-                    "anchor_coef": coef, "lr": a.lr, "decisions": len(buffers[name]), "games": len(gs),
-                    "collect_sec": t_collect, "ppo_sec": t_ppo, "update_sec": dt,
-                    "games_per_hour": m["throughput/games_per_hour"],
-                    "updates_per_hour": m["throughput/updates_per_hour"],
-                    "score_train": m[f"{name}/train/score"],
-                    "score_vs_clones": m[f"{name}/train/score_vs_clones"],
-                    "score_vs_snapshots": m[f"{name}/train/score_vs_snapshots"],
-                    "games_total": st["games"], "decisions_total": st["decisions"],
-                    "pool_snapshots": len(pool.snapshots),
-                    "mem_available_gb": m["sys/mem_available_gb"], "rss_tree_gb": m["sys/rss_tree_gb"],
-                    "worker_cap": worker_cap, "screen_locked": locked,
-                })
-                print("[multi-league] u%d %s %s games=%d dec=%d score=%.3f akl=%.4f acoef=%.3f kl=%.4f ent=%.3f" % (
-                    u, "V" if value_only else "P", name, len(gs), len(buffers[name]),
-                    m[f"{name}/train/score"] if gs else float("nan"),
-                    pm["anchor_kl"], coef, pm["approx_kl"], pm["entropy"]), flush=True)
-            if pool.snapshots:
-                for name in names:
-                    w = pool.pfsp_weights(name)
-                    if w:
-                        m[f"{name}/pool/pfsp_max_share"] = max(w) / sum(w)
-            if device.type == "cuda":
-                m["sys/gpu_max_alloc_gb"] = torch.cuda.max_memory_allocated() / 1024**3
-            tracker.log(m, step=u)
-            games_log.flush()
-            persist()
-            if tw.due():
-                tw.flush()
-            buffers = {n: [] for n in names}
-            games_by = {n: [] for n in names}
+            done, _ = wait(waits, timeout=min(30.0, a.lock_poll_sec), return_when=FIRST_COMPLETED)
+            ingest_done(done)
+            if upd_fut is not None and upd_fut.done():
+                metrics = upd_fut.result()
+                upd_fut = None
+                ok = finish_update(ppo_bufs, ppo_games, ppo_meta, metrics)
+                if not ok:
+                    break
+            else:
+                continue
     finally:
+        if upd_fut is not None:
+            try:
+                upd_fut.result()
+            except Exception:
+                pass
+            upd_fut = None
+        if upd_ex is not None:
+            upd_ex.shutdown(wait=True)
         persist()
         tw.flush()
         games_log.close()
