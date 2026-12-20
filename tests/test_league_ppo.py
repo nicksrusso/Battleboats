@@ -15,8 +15,8 @@ from battleboats.envs.observation import TOKEN_DIM
 from battleboats.training.league_play import _recording_agent_cls, pack_transitions, unpack_transitions
 from battleboats.training.plan_clone import PLAN_GLOBALS_DIM, plan_choice_logp
 from battleboats.training.policy import PolicyNetwork, set_dropout
-from battleboats.training.ppo_buffer import RolloutBuffer, collate_transitions
-from battleboats.training.ppo_update import ppo_update
+from battleboats.training.ppo_buffer import RolloutBuffer, collate_transitions, slice_collated
+from battleboats.training.ppo_update import amp_bf16_enabled, ppo_update
 from battleboats.ui.maps import resolve_map
 
 
@@ -158,3 +158,56 @@ def test_no_target_kl_runs_every_epoch(recorded):
 def test_bad_kl_stop_mode_raises(recorded):
     with pytest.raises(ValueError):
         _moving_update(recorded, target_kl=0.01, kl_stop="update")
+
+
+def test_prestage_minibatches_match_full_collate(recorded):
+    _net_, traj = recorded
+    rb = RolloutBuffer()
+    rb.add(traj)
+    full, masks = collate_transitions(traj)
+    seen = 0
+    for batch, mb_masks in rb.iter_minibatches(16, shuffle=False, prestage=True):
+        n = batch["tokens"].shape[0]
+        idx = torch.arange(seen, seen + n)
+        sliced, sliced_masks = slice_collated(full, masks, idx)
+        for k in batch:
+            assert torch.equal(batch[k], sliced[k]), k
+        assert torch.equal(mb_masks.asset, sliced_masks.asset)
+        seen += n
+    assert seen == len(traj)
+
+
+def test_amp_bf16_is_noop_on_cpu_and_matches_fp32(recorded):
+    net, traj = recorded
+    assert amp_bf16_enabled(True, torch.device("cpu")) is False
+    pol_a = copy.deepcopy(net)
+    pol_b = copy.deepcopy(net)
+    rb = RolloutBuffer()
+    rb.add(traj)
+    torch.manual_seed(0)
+    m_fp32 = ppo_update(pol_a, torch.optim.SGD(pol_a.parameters(), lr=0.0), rb,
+                        epochs=1, minibatch_size=len(traj), amp_bf16=False,
+                        device=torch.device("cpu"))
+    torch.manual_seed(0)
+    m_amp = ppo_update(pol_b, torch.optim.SGD(pol_b.parameters(), lr=0.0), rb,
+                       epochs=1, minibatch_size=len(traj), amp_bf16=True,
+                       device=torch.device("cpu"))
+    assert m_amp["approx_kl"] == pytest.approx(m_fp32["approx_kl"], abs=1e-6)
+    assert m_amp["anchor_kl"] == pytest.approx(m_fp32["anchor_kl"], abs=1e-6)
+    for k, v in pol_a.state_dict().items():
+        assert torch.equal(v, pol_b.state_dict()[k]), k
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="bf16 autocast is a CUDA/ROCm path")
+def test_amp_bf16_cuda_forward_is_finite_and_kl_stable(recorded):
+    net, traj = recorded
+    device = torch.device("cuda")
+    pol = copy.deepcopy(net).to(device)
+    rb = RolloutBuffer()
+    rb.add(traj)
+    m = ppo_update(pol, torch.optim.SGD(pol.parameters(), lr=0.0), rb,
+                   epochs=1, minibatch_size=min(32, len(traj)), amp_bf16=True,
+                   device=device, anchor=copy.deepcopy(net).to(device), anchor_coef=0.1)
+    assert m["approx_kl"] == pytest.approx(0.0, abs=2e-2)
+    assert m["anchor_kl"] == pytest.approx(0.0, abs=2e-2)
+    assert all(v == v and abs(v) < 1e6 for v in m.values() if isinstance(v, float))

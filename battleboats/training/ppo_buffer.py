@@ -164,6 +164,20 @@ def collate_transitions(
     return batch, masks
 
 
+def slice_collated(
+    batch: Dict[str, torch.Tensor],
+    masks: StoredMasks,
+    idx: torch.Tensor,
+) -> Tuple[Dict[str, torch.Tensor], StoredMasks]:
+    """Index a collated ``(batch, masks)`` pair along the batch axis."""
+    sliced = {k: v.index_select(0, idx) for k, v in batch.items()}
+    return sliced, StoredMasks(
+        masks.asset.index_select(0, idx),
+        masks._verb_mask.index_select(0, idx),
+        {k: v.index_select(0, idx) for k, v in masks._target_masks.items()},
+    )
+
+
 class RolloutBuffer:
     """Accumulate GAE'd transitions and serve them as shuffled minibatches.
 
@@ -194,9 +208,32 @@ class RolloutBuffer:
         device: Optional[torch.device] = None,
         shuffle: bool = True,
         generator: Optional[torch.Generator] = None,
+        prestage: bool = False,
     ) -> Iterator[Tuple[Dict[str, torch.Tensor], StoredMasks]]:
-        """Yield ``(batch, masks)`` chunks; reshuffles on each call (one epoch)."""
+        """Yield ``(batch, masks)`` chunks; reshuffles on each call (one epoch).
+
+        Default: collate each minibatch from Python ``Transition`` objects (the
+        original path). ``prestage=True`` collates the whole buffer once, moves
+        it to ``device``, then slices shuffled minibatches on that device. That
+        removes the per-minibatch Python pad/stack and the repeated host-to-device
+        copies, which is the PPO hot path for large league buffers.
+        """
         n = len(self.transitions)
+        if n == 0:
+            return
+        if prestage:
+            batch, masks = collate_transitions(self.transitions, device=device)
+            idx_device = batch["tokens"].device
+            if shuffle:
+                # Generators are CPU-side; permute there, then move the index.
+                idx = torch.randperm(n, generator=generator)
+                if idx_device.type != "cpu":
+                    idx = idx.to(idx_device)
+            else:
+                idx = torch.arange(n, device=idx_device)
+            for start in range(0, n, batch_size):
+                yield slice_collated(batch, masks, idx[start : start + batch_size])
+            return
         idx = torch.randperm(n, generator=generator) if shuffle else torch.arange(n)
         for start in range(0, n, batch_size):
             sel = idx[start : start + batch_size]
