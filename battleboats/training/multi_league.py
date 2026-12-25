@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
-from battleboats.training.league import CLONE, SNAPSHOT, Opponent
+from battleboats.training.league import CLONE, MAX_INCOME_ALPHA, SNAPSHOT, Opponent
 
 LEARNER = "learner"
 
@@ -49,6 +49,35 @@ def parse_named_paths(items: Sequence[str], *, flag: str) -> Dict[str, str]:
         if name in out:
             raise ValueError(f"duplicate {flag} name {name}")
         out[name] = path
+    return out
+
+
+def parse_income_bonuses(items: Sequence[str], *, flag: str = "--income-bonus") -> Dict[str, float]:
+    """Parse repeated ``PERSONALITY=ALPHA`` flags. Names are uppercased.
+
+    ``ALPHA`` must be in ``[0, MAX_INCOME_ALPHA]`` so a loss plus the maximum
+    bonus stays well below a draw or a win.
+    """
+    out: Dict[str, float] = {}
+    for raw in items:
+        if "=" not in raw:
+            raise ValueError(f"{flag} expects PERSONALITY=ALPHA, got {raw!r}")
+        name, value = raw.split("=", 1)
+        name = name.strip().upper()
+        value = value.strip()
+        if not name or not value:
+            raise ValueError(f"{flag} expects PERSONALITY=ALPHA, got {raw!r}")
+        if name in out:
+            raise ValueError(f"duplicate {flag} name {name}")
+        try:
+            alpha = float(value)
+        except ValueError as exc:
+            raise ValueError(f"{flag} {name}: ALPHA must be a float, got {value!r}") from exc
+        if alpha < 0.0 or alpha > MAX_INCOME_ALPHA:
+            raise ValueError(
+                f"{flag} {name}: ALPHA must be in [0, {MAX_INCOME_ALPHA}], got {alpha}"
+            )
+        out[name] = alpha
     return out
 
 

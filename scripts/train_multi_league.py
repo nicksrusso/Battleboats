@@ -57,7 +57,7 @@ from battleboats.telemetry import TelemetryWriter, file_sha256, utcnow  # noqa: 
 from battleboats.training.checkpoints import frozen_copy, load_checkpoint, save_checkpoint  # noqa: E402
 from battleboats.training.desktop_lock import LockMonitor  # noqa: E402
 from battleboats.training.device import resolve_device  # noqa: E402
-from battleboats.training.league import CLONE, SNAPSHOT, Opponent, random_seat  # noqa: E402
+from battleboats.training.league import CLONE, DEFAULT_INCOME_NORM, SNAPSHOT, Opponent, random_seat  # noqa: E402
 from battleboats.training.league_play import init_worker, play_game, unpack_transitions  # noqa: E402
 from battleboats.training.league_stop import StopConfig, StopMonitor  # noqa: E402
 from battleboats.training.multi_league import (  # noqa: E402
@@ -67,6 +67,7 @@ from battleboats.training.multi_league import (  # noqa: E402
     league_agent_name,
     learner_snapshot_path,
     learner_weights_path,
+    parse_income_bonuses,
     parse_named_paths,
     personality_dir,
     snapshot_id,
@@ -277,6 +278,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--draw-reward", type=float, default=-0.15)
+    ap.add_argument("--income-bonus", action="append", default=[],
+                    help="PERSONALITY=ALPHA, optional terminal income bonus for that learner (repeatable). "
+                         "ALPHA must be in [0, 0.3]. Default: no bonus.")
+    ap.add_argument("--income-norm", type=float, default=DEFAULT_INCOME_NORM,
+                    help="cash-earned scale; bonus uses clamp(income / income_norm, 0, 1)")
     ap.add_argument("--critic-warmup", type=int, default=10)
     ap.add_argument("--anchor-coef", type=float, default=0.1)
     ap.add_argument("--anchor-decay", type=int, default=300)
@@ -334,8 +340,14 @@ def main(argv=None) -> int:
         learner_paths = parse_named_paths(a.learner, flag="--learner")
         anchor_paths = parse_named_paths(a.anchor, flag="--anchor") if a.anchor else {}
         clones = parse_named_paths(a.clone, flag="--clone")
+        income_bonuses = parse_income_bonuses(a.income_bonus, flag="--income-bonus")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if a.income_norm <= 0:
+        raise SystemExit(f"--income-norm must be > 0, got {a.income_norm}")
+    unknown_bonus = sorted(set(income_bonuses) - set(learner_paths))
+    if unknown_bonus:
+        raise SystemExit(f"--income-bonus names with no --learner: {unknown_bonus}")
     for flag, mapping in (("--learner", learner_paths), ("--anchor", anchor_paths), ("--clone", clones)):
         for k, v in mapping.items():
             if not Path(v).is_file():
@@ -393,6 +405,9 @@ def main(argv=None) -> int:
     run_id = a.run_id or f"{out.resolve().parent.parent.name}/{out.resolve().parent.name}"
     tw = TelemetryWriter(out / "telemetry", flush_sec=a.telemetry_flush_sec)
     print(f"[multi-league] telemetry: {tw.fmt} under {out / 'telemetry'} (run_id {run_id})", flush=True)
+    if income_bonuses:
+        bonus_txt = ", ".join(f"{n}={income_bonuses[n]}" for n in sorted(income_bonuses))
+        print(f"[multi-league] income bonus: {bonus_txt} (norm {a.income_norm})", flush=True)
     clone_agent = {n: (f"bc_clone_{n.lower()}", f"{a.clone_tag}-{file_sha256(Path(pth))}") for n, pth in clones.items()}
     now0 = utcnow()
     tw.add("leagues", {"name": run_id, "created_at": now0})
@@ -488,6 +503,8 @@ def main(argv=None) -> int:
             "opp_kind": opp.kind, "opp_name": opp.name, "learner_seat": random_seat(rng),
             "draw_reward": a.draw_reward, "gamma": a.gamma, "lam": a.lam,
             "replay": rng.random() < a.replay_frac,
+            "income_alpha": float(income_bonuses.get(name, 0.0)),
+            "income_norm": float(a.income_norm),
         }
 
     def telemetry_game(r: Dict[str, Any], job: Dict[str, Any]) -> None:
@@ -819,6 +836,8 @@ def main(argv=None) -> int:
             m[f"{name}/train/score_vs_clones"] = score_rows([r for r in gs if r["opp_kind"] == CLONE])
             m[f"{name}/train/score_vs_snapshots"] = score_rows([r for r in gs if r["opp_kind"] == SNAPSHOT])
             m[f"{name}/train/score_vs_learners"] = score_rows([r for r in gs if r["opp_kind"] == LEARNER])
+            bonuses = [float(r.get("income_bonus") or 0.0) for r in gs]
+            m[f"{name}/train/income_bonus_mean"] = statistics.mean(bonuses) if bonuses else 0.0
             tw.add("league_updates", {
                 "league_name": run_id, "update_idx": u,
                 "learner_name": league_agent_name(run_id, name), "learner_tag": ltag(u),
@@ -841,10 +860,11 @@ def main(argv=None) -> int:
                 "worker_cap": worker_cap, "screen_locked": locked,
             })
             print("[multi-league] u%d %s %s games=%d dec=%d score=%.3f akl=%.4f acoef=%.3f kl=%.4f ent=%.3f "
-                  "collect=%.0fs ppo=%.0fs upd=%.0fs" % (
+                  "ib=%.4f collect=%.0fs ppo=%.0fs upd=%.0fs" % (
                       u, "V" if value_only else "P", name, len(gs), len(train_bufs[name]),
                       m[f"{name}/train/score"] if gs else float("nan"),
                       pm["anchor_kl"], coef, pm["approx_kl"], pm["entropy"],
+                      m[f"{name}/train/income_bonus_mean"],
                       t_collect, t_ppo, dt), flush=True)
         if pool.snapshots:
             for name in names:

@@ -23,6 +23,7 @@ from battleboats.training.multi_league import (
     LEARNER,
     MultiLeagueConfig,
     MultiOpponentPool,
+    parse_income_bonuses,
     parse_named_paths,
     snapshot_id,
 )
@@ -326,6 +327,7 @@ def test_league_v110_config_dry_run():
     assert "2.5e-5" in text and "0.015" in text and "0.02" in text
     assert "--critic-warmup" in cmd and "10" in cmd
     assert "--async-overlap" in cmd and "--amp-bf16" in cmd
+    assert "--income-bonus" in cmd and "ECONOMIC_BOOM=0.2" in cmd
 
 
 def test_human_games_resolve_multi_personality_snapshot(tmp_path: Path):
@@ -360,6 +362,27 @@ def test_async_and_amp_cli_flags():
     off = ap.parse_args(base + ["--no-async-overlap", "--amp-bf16"])
     assert off.async_overlap is False
     assert off.amp_bf16 is True
+
+
+def test_income_bonus_cli_parsing():
+    ml = _load_script("train_multi_league")
+    ap = ml.build_parser()
+    base = [
+        "--learner", "ECONOMIC_BOOM=/a.pt", "--clone", "ECONOMIC_BOOM=/a.pt", "--save-dir", "/tmp/x",
+    ]
+    defaults = ap.parse_args(base)
+    assert defaults.income_bonus == []
+    assert defaults.income_norm == ml.DEFAULT_INCOME_NORM
+    parsed = ap.parse_args(base + [
+        "--income-bonus", "ECONOMIC_BOOM=0.2",
+        "--income-bonus", "RAIDER_BLITZ=0.1",
+        "--income-norm", "12000",
+    ])
+    assert parsed.income_bonus == ["ECONOMIC_BOOM=0.2", "RAIDER_BLITZ=0.1"]
+    assert parsed.income_norm == 12000.0
+    assert parse_income_bonuses(parsed.income_bonus) == {"ECONOMIC_BOOM": 0.2, "RAIDER_BLITZ": 0.1}
+    with pytest.raises(ValueError):
+        parse_income_bonuses(["ECONOMIC_BOOM=0.4"])
 
 
 def test_staleness_bound_drops_only_older_than_max():
@@ -407,7 +430,9 @@ def test_async_overlap_trains_resumes_and_honors_stop(tmp_path: Path):
     assert (save / "BALANCED_ADAPTIVE" / "state.pt").is_file()
     assert (save / "RAIDER_BLITZ" / "weights" / "learner_v000001.pt").is_file()
 
-    rc = ml.main(_tiny_league_argv(tmp_path, save, ["--max-updates", "2"]))
+    rc = ml.main(_tiny_league_argv(tmp_path, save, [
+        "--max-updates", "2", "--income-bonus", "BALANCED_ADAPTIVE=0.2",
+    ]))
     assert rc == 0
     ck = torch.load(save / "state.pt", map_location="cpu", weights_only=False)
     assert ck["counters"]["update"] == 2

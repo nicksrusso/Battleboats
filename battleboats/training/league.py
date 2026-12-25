@@ -143,11 +143,61 @@ def random_seat(rng: random.Random) -> int:
     return 0 if rng.random() < 0.5 else 1
 
 
+# Loss + max income bonus must stay well below a draw (default -0.15) and a win.
+MAX_INCOME_ALPHA = 0.3
+# 48x24 scripted ECONOMIC_BOOM sample: games lasting >= 40 turns earned a
+# median of 9000 cash (wins >= 40 turns: median 7700, mean 9380). 10000 puts
+# a typical strong-economy game near 1.0 after the clamp. Cash on hand at
+# game end had median 100, so it is the wrong metric.
+DEFAULT_INCOME_NORM = 10000.0
+
+
 def terminal_reward(winner: Optional[int], seat: int, draw_reward: float) -> float:
     """+1 win, -1 loss, ``draw_reward`` for a game that ended with no winner."""
     if winner is None:
         return float(draw_reward)
     return 1.0 if int(winner) == int(seat) else -1.0
+
+
+def income_bonus(metric: float, alpha: float, income_norm: float) -> float:
+    """``alpha * clamp(metric / income_norm, 0, 1)``. Zero when ``alpha`` is 0."""
+    alpha = float(alpha)
+    if alpha == 0.0:
+        return 0.0
+    if alpha < 0.0 or alpha > MAX_INCOME_ALPHA:
+        raise ValueError(f"income alpha must be in [0, {MAX_INCOME_ALPHA}], got {alpha}")
+    norm = float(income_norm)
+    if norm <= 0.0:
+        raise ValueError(f"income_norm must be > 0, got {income_norm}")
+    frac = float(metric) / norm
+    if frac < 0.0:
+        frac = 0.0
+    elif frac > 1.0:
+        frac = 1.0
+    return alpha * frac
+
+
+def shaped_terminal_reward(
+    winner: Optional[int],
+    seat: int,
+    draw_reward: float,
+    *,
+    income_metric: float = 0.0,
+    income_alpha: float = 0.0,
+    income_norm: float = DEFAULT_INCOME_NORM,
+) -> float:
+    """Win/loss/draw plus an optional income bonus for a shaped learner.
+
+    ``income_alpha == 0`` returns the same value as :func:`terminal_reward`.
+    """
+    base = terminal_reward(winner, seat, draw_reward)
+    return base + income_bonus(income_metric, income_alpha, income_norm)
+
+
+def cash_earned_delta(cash_before: int, cash_after: int) -> int:
+    """Positive cash change: income ticks and merchant deliveries, not spends."""
+    delta = int(cash_after) - int(cash_before)
+    return delta if delta > 0 else 0
 
 
 def compute_gae_turns(transitions: Sequence[Any], gamma: float, lam: float) -> None:
