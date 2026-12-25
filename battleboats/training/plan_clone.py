@@ -76,6 +76,49 @@ def is_plan_policy(net) -> bool:
     return int(getattr(net, "plan_types", 0) or 0) > 0
 
 
+def policy_device(net) -> torch.device:
+    """Device of ``net``'s parameters (CPU if the module has none)."""
+    try:
+        return next(net.parameters()).device
+    except StopIteration:
+        return torch.device("cpu")
+
+
+def devices_match(left, right) -> bool:
+    """True when two devices name the same place (cuda equals cuda:0)."""
+    a, b = torch.device(left), torch.device(right)
+    if a.type != b.type:
+        return False
+    if a.index is None or b.index is None:
+        return True
+    return a.index == b.index
+
+
+def masks_for_policy(net, engine, pid: int, masks: Optional[ActionMasks] = None) -> ActionMasks:
+    """``ActionMasks`` whose tensors live on ``net``'s device.
+
+    Harvest / factor() keep the CPU default. Play and rollout must build (or
+    rebuild) masks on the policy device so ``encode`` / ``act`` never mix CPU
+    observations with CUDA weights.
+    """
+    device = policy_device(net)
+    if masks is not None:
+        existing = getattr(masks, "device", None)
+        if existing is not None and devices_match(existing, device):
+            return masks
+    return ActionMasks(
+        engine,
+        pid,
+        device=device,
+        canonicalize_x=bool(getattr(net, "canonicalize_x", False)),
+    )
+
+
+def obs_on_device(masks, device) -> tuple:
+    """tokens, pad_mask, globals moved onto ``device``."""
+    return masks.tokens.to(device), masks.pad_mask.to(device), masks.globals.to(device)
+
+
 def plan_choice_logp(net, tokens: torch.Tensor, pad_mask: torch.Tensor, globals_t: torch.Tensor, plan_choice: torch.Tensor):
     """log pi(plan) and plan entropy for rows that sampled a plan (PPO on plan clones).
 
@@ -167,7 +210,9 @@ class PlanCloneAgent:
     @torch.no_grad()
     def sample_plan(self, masks: ActionMasks) -> int:
         net = self.net
-        _emb, ctx = net.encode(masks.tokens, masks.pad_mask, plan_globals(masks.globals, PLAN_NONE))
+        device = policy_device(net)
+        tokens, pad_mask, globals_t = obs_on_device(masks, device)
+        _emb, ctx = net.encode(tokens, pad_mask, plan_globals(globals_t, PLAN_NONE))
         ctx = net._with_skill(ctx, 0, 1)
         logits = net.plan_logits(ctx)[0]
         if getattr(net, "greedy", False):
@@ -176,9 +221,7 @@ class PlanCloneAgent:
 
     @torch.no_grad()
     def choose(self, engine, pid: int, masks: Optional[ActionMasks] = None):
-        masks = masks if masks is not None else ActionMasks(
-            engine, pid, canonicalize_x=bool(getattr(self.net, "canonicalize_x", False))
-        )
+        masks = masks_for_policy(self.net, engine, pid, masks)
         masks._ensure_built()
         can_build = any(BUILD in vs for vs in masks._verbs.values())
         if self.plan < 0 and can_build:
@@ -186,8 +229,10 @@ class PlanCloneAgent:
             name = SHIP_TYPE_ORDER[self.plan].value
             self.stats["plans"][name] = self.stats["plans"].get(name, 0) + 1
         pm = PlanMasks(masks, self.plan)
+        device = policy_device(self.net)
+        tokens, pad_mask, globals_t = obs_on_device(masks, device)
         a, v, t, _lp, _val = self.net.act(
-            masks.tokens, masks.pad_mask, pm, skill_idx=0, globals=plan_globals(masks.globals, self.plan)
+            tokens, pad_mask, pm, skill_idx=0, globals=plan_globals(globals_t, self.plan)
         )
         return masks.to_action(asset_idx=a, verb_idx=v, target_idx=t)
 
