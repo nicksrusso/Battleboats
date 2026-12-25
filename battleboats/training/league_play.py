@@ -196,14 +196,20 @@ def _trim_heap() -> None:
 def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     """Play one game. Job keys: kind (train|eval), seed, torch_seed, map, backend,
     learner_path, opp_path (None = the learner's weights), learner_seat,
-    draw_reward, gamma, lam."""
+    draw_reward, gamma, lam. Optional train-only keys: income_alpha, income_norm."""
     import torch
 
     from battleboats.agents.scripted_agent import engine_accepts  # legality check only
     from battleboats.backend_select import make_engine
     from battleboats.core.actions import BuildShipAction, CapturePortAction, EndTurnAction
     from battleboats.llm.prompt import action_record
-    from battleboats.training.league import compute_gae_turns, terminal_reward
+    from battleboats.training.league import (
+        DEFAULT_INCOME_NORM,
+        cash_earned_delta,
+        compute_gae_turns,
+        shaped_terminal_reward,
+        terminal_reward,
+    )
     from battleboats.training.plan_clone import PlanCloneAgent
     from battleboats.ui.maps import resolve_map
 
@@ -234,6 +240,8 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     forced = 0
     steps = 0
     traj: List[Any] = []
+    cash_prev = [int(engine.players[0].cash), int(engine.players[1].cash)]
+    cash_earned = [0, 0]
     while engine.winner is None and engine.turn < max_turns and steps < max_steps:
         pid = int(engine.current_player)
         agent = agents[pid]
@@ -273,11 +281,25 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
                            "legal_actions": legal_json, "action": action_record(action),
                            "fallback": overridden, "latency_ms": latency_ms, "cost": 0})
         engine.step(action)
+        for pid_cash in (0, 1):
+            now = int(engine.players[pid_cash].cash)
+            cash_earned[pid_cash] += cash_earned_delta(cash_prev[pid_cash], now)
+            cash_prev[pid_cash] = now
         steps += 1
 
     w = engine.winner
+    income_metric = float(cash_earned[lseat])
+    income_alpha = float(job.get("income_alpha") or 0.0) if job["kind"] == "train" else 0.0
+    income_norm = float(job.get("income_norm") or DEFAULT_INCOME_NORM)
+    base = terminal_reward(w, lseat, float(job["draw_reward"]))
+    shaped = shaped_terminal_reward(
+        w, lseat, float(job["draw_reward"]),
+        income_metric=income_metric, income_alpha=income_alpha, income_norm=income_norm,
+    )
+    bonus = shaped - base
     if traj:
-        traj[-1].reward = terminal_reward(w, lseat, float(job["draw_reward"]))
+        # Only the learner trajectory is recorded; eval jobs skip this block.
+        traj[-1].reward = shaped if income_alpha else base
         compute_gae_turns(traj, gamma=float(job["gamma"]), lam=float(job["lam"]))
     end_alive = _alive_by_type(engine)
     tel = {
@@ -293,6 +315,8 @@ def play_game(job: Dict[str, Any]) -> Dict[str, Any]:
     try:
         out = _result(job, engine, lseat, w, max_turns, steps, forced, buys, traj, t0)
         out["telemetry"] = tel
+        out["income_metric"] = income_metric
+        out["income_bonus"] = float(bonus) if job["kind"] == "train" else 0.0
         return out
     finally:
         del traj

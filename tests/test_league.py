@@ -9,15 +9,21 @@ import pytest
 
 from battleboats.training.league import (
     CLONE,
+    DEFAULT_INCOME_NORM,
     LATEST,
+    MAX_INCOME_ALPHA,
     SNAPSHOT,
     LeagueConfig,
     Opponent,
     OpponentPool,
+    cash_earned_delta,
     compute_gae_turns,
+    income_bonus,
     random_seat,
+    shaped_terminal_reward,
     terminal_reward,
 )
+from battleboats.training.multi_league import parse_income_bonuses
 
 CLONES = {f"C{i}": f"/c{i}.pt" for i in range(6)}
 
@@ -131,6 +137,55 @@ def test_terminal_reward():
     assert terminal_reward(1, 1, -0.15) == 1.0
     assert terminal_reward(0, 1, -0.15) == -1.0
     assert terminal_reward(None, 0, -0.15) == -0.15
+
+
+def test_shaped_terminal_reward_win_loss_draw_with_and_without_bonus():
+    alpha, norm, draw = 0.2, 1000.0, -0.15
+    half = 500.0
+    assert shaped_terminal_reward(1, 1, draw) == 1.0
+    assert shaped_terminal_reward(0, 1, draw) == -1.0
+    assert shaped_terminal_reward(None, 0, draw) == draw
+    assert shaped_terminal_reward(1, 1, draw, income_metric=half, income_alpha=alpha, income_norm=norm) == pytest.approx(1.1)
+    assert shaped_terminal_reward(0, 1, draw, income_metric=half, income_alpha=alpha, income_norm=norm) == pytest.approx(-0.9)
+    assert shaped_terminal_reward(None, 0, draw, income_metric=half, income_alpha=alpha, income_norm=norm) == pytest.approx(-0.05)
+    # max bonus on a loss stays well below a draw and a win
+    loss_max = shaped_terminal_reward(0, 1, draw, income_metric=norm, income_alpha=MAX_INCOME_ALPHA, income_norm=norm)
+    assert loss_max == pytest.approx(-1.0 + MAX_INCOME_ALPHA)
+    assert loss_max < draw < 1.0
+
+
+def test_income_bonus_clamps_and_unlisted_personality_gets_none():
+    assert income_bonus(0.0, 0.2, 1000.0) == 0.0
+    assert income_bonus(-50.0, 0.2, 1000.0) == 0.0
+    assert income_bonus(500.0, 0.2, 1000.0) == pytest.approx(0.1)
+    assert income_bonus(1000.0, 0.2, 1000.0) == pytest.approx(0.2)
+    assert income_bonus(5000.0, 0.2, 1000.0) == pytest.approx(0.2)
+    bonuses = parse_income_bonuses(["ECONOMIC_BOOM=0.2"])
+    assert bonuses.get("ECONOMIC_BOOM", 0.0) == 0.2
+    assert bonuses.get("RAIDER_BLITZ", 0.0) == 0.0
+    assert shaped_terminal_reward(
+        1, 1, -0.15, income_metric=DEFAULT_INCOME_NORM,
+        income_alpha=bonuses.get("RAIDER_BLITZ", 0.0),
+    ) == 1.0
+    assert cash_earned_delta(100, 150) == 50
+    assert cash_earned_delta(150, 50) == 0
+
+
+def test_parse_income_bonuses_cli_values():
+    assert parse_income_bonuses([]) == {}
+    assert parse_income_bonuses(["economic_boom=0.2", "RAIDER_BLITZ=0"]) == {
+        "ECONOMIC_BOOM": 0.2, "RAIDER_BLITZ": 0.0,
+    }
+    with pytest.raises(ValueError):
+        parse_income_bonuses(["ECONOMIC_BOOM"])
+    with pytest.raises(ValueError):
+        parse_income_bonuses(["ECONOMIC_BOOM=0.2", "ECONOMIC_BOOM=0.1"])
+    with pytest.raises(ValueError):
+        parse_income_bonuses(["ECONOMIC_BOOM=0.31"])
+    with pytest.raises(ValueError):
+        parse_income_bonuses(["ECONOMIC_BOOM=-0.1"])
+    with pytest.raises(ValueError):
+        income_bonus(100.0, 0.31, 1000.0)
 
 
 @dataclass
